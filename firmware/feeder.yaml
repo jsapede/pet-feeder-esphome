@@ -1,0 +1,17 @@
+# Entrée de PRODUCTION : à n'utiliser qu'après validation du dev.
+# Le nom d'appareil reste `feeder` -> les entity_id HA restent
+# sensor.feeder_raw_feed_plan, switch.feeder_feeding_schedule, etc.
+# ce qui conserve la carte dispenser-schedule-card et les automatisations.
+
+substitutions:
+  device_name: feeder
+  friendly_name: Pet Feeder
+  static_ip: "192.168.1.12"
+  wifi_ssid: !secret wifi_ssid
+  wifi_password: !secret wifi_password
+  ap_password: !secret feeder_ap_password
+  api_key: !secret feeder_api_key
+  ota_password: !secret feeder_ota_password
+
+packages:
+  base: !include common.yaml

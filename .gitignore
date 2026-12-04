@@ -1,0 +1,13 @@
+# Secrets et artefacts locaux — jamais publiés
+secrets.yaml
+.esphome/
+*.log
+
+# Clones amont (voir README : à cloner soi-même)
+vendor/
+
+# Binaires de test
+tools/test_core
+
+# Ancien historique local, jamais publié
+.git-old/
