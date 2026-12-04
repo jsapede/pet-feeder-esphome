@@ -20,7 +20,9 @@
 
 substitutions:
   device_name: pet-feeder
-  friendly_name: Pet Feeder
+  # Nom affiché distinct de celui de l'appareil en service : deux appareils
+  # homonymes dans le tableau de bord sont impossibles à distinguer.
+  friendly_name: Pet Feeder (dev)
   tz: Europe/Paris
   # Adaptez à votre réseau.
   static_ip: "192.168.1.12"
