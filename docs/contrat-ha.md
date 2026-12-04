@@ -1,4 +1,4 @@
-# Contrat HA — ce qui doit rester stable
+# Contrat HA : ce qui doit rester stable
 
 Source : `vendor/dispenser-schedule-card/src/devices/XiaomiSmartFeeder.ts` et
 `docs/xiaomi-smart-feeder.md` du dépôt amont, plus l'ancien firmware maison.
@@ -71,7 +71,7 @@ production reste `feeder`, donc les `entity_id` ne bougent pas.
 | `sensor.<dev>_quota_restant` | sensor | jetons restants |
 | `number.<dev>_quota_24h` | number `mode: box` | capacité du seau, saisie entière (défaut 25) |
 | `number.<dev>_anti_glouton` | number `mode: box` | intervalle minimal entre deux distributions, minutes (défaut 30) |
-| `text_sensor.<dev>_last_verdict` | text_sensor | `idle`/`ok`/`quota`/`cooldown`/`disabled`/`bad_amount`/`no_time`/`timeout` |
+| `text_sensor.<dev>_last_verdict` | text_sensor | `idle`/`ok`/`quota`/`cooldown`/`slot_soon`/`disabled`/`bad_amount`/`no_time`/`timeout` |
 | `text_sensor.<dev>_last_error` | text_sensor | dernière cause d'anomalie, historisée (`pas de confirmation du MCU (timeout)`, `défaut MCU: …`, `gamelle vide`, `coupure de courant détectée par le MCU`) |
 | `binary_sensor.<dev>_feed_failed` | binary_sensor | une commande est partie, le MCU n'a pas confirmé |
 | `sensor.<dev>_anti_glouton_restant` | sensor | minutes avant que l'anti-glouton autorise une distribution (0 = libre) |
@@ -82,7 +82,7 @@ production reste `feeder`, donc les `entity_id` ne bougent pas.
 | `esphome.<dev>_edit_scheduled_feed` | service | contrat carte |
 | `esphome.<dev>_remove_scheduled_feed` | service | contrat carte |
 | `esphome.<dev>_toggle_scheduled_feed` | service | contrat carte |
-| `esphome.<dev>_dispense_food` | service | distribution manuelle |
+| `esphome.<dev>_dispense_food` | service | distribution manuelle, hors quota et hors anti-glouton |
 | `esphome.<dev>_refresh_feed_plan` | service | no-op de compatibilité |
 
 ## Où s'appliquent le quota et l'anti-glouton
@@ -95,9 +95,36 @@ deux chemins de distribution :
 
 Dans les deux cas le cooldown se mesure sur `last_feed_epoch`, posé à l'envoi de
 la commande (réservation) et non au succès : un créneau ne peut donc pas
-doubler une demande caméra, ni l'inverse. La distribution manuelle (bouton ou
-service `dispense_food`) est volontairement hors quota — un humain qui appuie
-veut distribuer — mais elle arme le cooldown et consomme le seau au succès.
+doubler une demande caméra, ni l'inverse.
+
+Une demande caméra est en plus refusée quand un créneau du plan tombe dans les
+`min_interval` prochaines minutes : verdict `slot_soon`. Sans cette règle, la
+caméra pouvait distribuer trente minutes avant une distribution programmée, soit
+deux doses rapprochées.
+
+La distribution manuelle (bouton ou service `dispense_food`) est un contournement
+complet :
+
+- elle ne touche pas `last_feed_epoch`, donc elle ne prolonge ni ne réarme le
+  cooldown en cours, qui garde son échéance ;
+- elle ne débite pas le seau 24 h, donc elle ne retire rien au planning ni à la
+  caméra ;
+- elle compte dans le total du jour, comme toute portion réellement sortie.
+
+## Deux compteurs, deux usages
+
+`dispensed_today` compte tout ce qui est sorti depuis minuit, appuis manuels
+compris. Il est persisté et remis à zéro au changement de jour local, jamais
+pendant un démarrage : l'horloge n'est pas encore synchronisée à ce moment-là, la
+comparaison exige donc une année plausible pour éviter un faux changement de jour
+qui effacerait le total et réarmerait tous les créneaux.
+
+`portions_24h` est le seau glissant sur 24 h. Seules la caméra et le planning le
+débitent.
+
+La quantité confirmée est celle que l'ESP a demandée. `outfood_num` (siid 4,
+piid 4) n'est qu'un repli : au repos le MCU y republie son réglage interne, qui
+n'est pas la dernière dose sortie.
 
 Sans horloge valide (`now_e == 0`), `request_feed` refuse avec `no_time`
 plutôt que de décider sur un temps faux.
@@ -105,7 +132,7 @@ plutôt que de décider sur un temps faux.
 Un créneau dont la fenêtre de rattrapage est dépassée est marqué `1` (échec)
 par la boucle, pour que la carte dise la vérité au lieu d'afficher « à venir ».
 
-## Automatisations à revoir après bascule (phase 4, pas avant)
+## Automatisations après bascule (fait le 2026-12-04)
 
 - `automation.distribution_camera` : remplacer `esphome.feeder_dispense_food`
   par `esphome.feeder_request_feed` (l'ESP décide).
@@ -161,7 +188,7 @@ que la lib décode comme des propriétés sans composant :
 Ces avertissements portent sur le padding, pas sur les valeurs : les capteurs se
 remplissent bien (`'Food Level' >> 'Normal'`, `'Feeder Clean Timer' >> 6 d`).
 Le `miot_poll: false` historique était donc un contournement du **bruit de log**,
-pas d'une panne de lecture. Une première analyse avait conclu le contraire — elle
+pas d'une panne de lecture. Une première analyse avait conclu le contraire, elle
 était fausse.
 
 Réglage retenu : polling actif sur tous les capteurs d'état, à

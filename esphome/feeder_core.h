@@ -151,7 +151,7 @@ inline int32_t bucket_take(int32_t tokens, int portions) {
 
 // ---- Décision ------------------------------------------------------------
 
-enum class Verdict { OK, DISABLED, NO_TOKENS, TOO_SOON, BAD_AMOUNT };
+enum class Verdict { OK, DISABLED, NO_TOKENS, TOO_SOON, SLOT_SOON, BAD_AMOUNT };
 
 inline const char *verdict_str(Verdict v) {
   switch (v) {
@@ -159,19 +159,43 @@ inline const char *verdict_str(Verdict v) {
     case Verdict::DISABLED: return "disabled";
     case Verdict::NO_TOKENS: return "quota";
     case Verdict::TOO_SOON: return "cooldown";
+    case Verdict::SLOT_SOON: return "slot_soon";
     case Verdict::BAD_AMOUNT: return "bad_amount";
   }
   return "unknown";
 }
 
+// Minutes avant le prochain créneau du plan encore à distribuer, 0 s'il tombe
+// maintenant, -1 s'il n'y en a aucun. Sert à interdire une distribution caméra
+// juste avant une distribution programmée : deux doses coup sur coup n'ont
+// pas de sens, c'est le même anti-glouton qui doit s'appliquer.
+inline int minutes_before_next_slot(const Slot *s, int n, int min_of_day) {
+  int best = -1;
+  for (int i = 0; i < n; ++i) {
+    if (slot_empty(s[i]) || s[i].status != 255) continue;
+    int at = s[i].hour * 60 + s[i].minute;
+    int d = at - min_of_day;
+    if (d < 0) d += 1440;
+    if (best < 0 || d < best) best = d;
+  }
+  return best;
+}
+
 // now_s = epoch UTC ; last_s = epoch de la dernière distribution (0 = jamais)
+// next_slot_min = minutes avant le prochain créneau, -1 pour ignorer la règle
+// (le planificateur doit passer -1, sinon un créneau se bloquerait lui-même).
 inline Verdict decide(bool enabled, int32_t tokens, int portions, int64_t now_s,
-                      int64_t last_s, uint32_t min_interval_min) {
+                      int64_t last_s, uint32_t min_interval_min,
+                      int next_slot_min = -1) {
   if (!valid_portions(portions)) return Verdict::BAD_AMOUNT;
   if (!enabled) return Verdict::DISABLED;
   if (last_s > 0 && now_s >= last_s &&
       static_cast<uint64_t>(now_s - last_s) < static_cast<uint64_t>(min_interval_min) * 60)
     return Verdict::TOO_SOON;
+  // Distribution à la demande trop proche d'un créneau : on laisse le créneau
+  // passer plutôt que de doubler la dose.
+  if (next_slot_min >= 0 && next_slot_min <= static_cast<int>(min_interval_min))
+    return Verdict::SLOT_SOON;
   if (!bucket_can_take(tokens, portions)) return Verdict::NO_TOKENS;
   return Verdict::OK;
 }

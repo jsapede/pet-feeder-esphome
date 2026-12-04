@@ -36,9 +36,31 @@ Three references, and what this repo takes from each.
 | Quota | daily counter reset at midnight | token bucket over a rolling 24 h |
 | Clock | Home Assistant only | Home Assistant, SNTP as fallback |
 | Dispense decision | split between HA and the MCU | one function, in the ESP (`feeder::decide`) |
-| Anti-gulp | Home Assistant timer | in the ESP, exposed in seconds and as `MM:SS` |
+| Anti-gulp | Home Assistant timer | in the ESP, one cooldown shared by every path |
 
 The decisions and the reasoning behind them are in [PLAN.md](PLAN.md).
+
+## Feed rules
+
+Three sources can dispense food, and they do not have the same rights.
+
+The schedule runs on its own. When a slot comes due the ESP sends the command
+and reserves the cooldown at that moment, not when the feeder confirms.
+
+An on-demand request, the camera path, goes through the same decision function
+and is refused in two cases: a distribution happened less than `anti_gulp`
+minutes ago (`cooldown`), or a scheduled slot is due within those same minutes
+(`slot_soon`). The second rule exists because the cat was getting a camera dose
+right before its scheduled one.
+
+A manual press is a full bypass. It dispenses, it counts in the daily total, and
+it changes nothing else: it does not touch the cooldown, so it does not extend or
+re-arm whatever is running, and it does not draw from the 24 h bucket, so the
+schedule and the camera lose nothing.
+
+That gives two numbers, and they are meant to differ. `dispensed_today` counts
+everything that came out since midnight, manual presses included. `portions_24h`
+is the rolling bucket, fed only by the schedule and the camera.
 
 ## Layout
 

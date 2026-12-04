@@ -103,6 +103,19 @@ globals:
     restore_value: true
     initial_value: "0"
 
+  # Origine de la distribution en cours de confirmation. Une distribution
+  # manuelle compte dans le total du jour mais ne débite pas le seau 24 h : un
+  # appui humain ne doit pas réduire ce qui reste au planning et à la caméra.
+  - id: last_fed_portions
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+  - id: pending_manual
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
   # Réservation d'anti-glouton : posée à l'envoi de la commande.
   - id: last_feed_epoch
     type: int64_t
@@ -286,9 +299,16 @@ api:
               ESP_LOGW("feed", "demande refusée: horloge non synchronisée");
               return;
             }
+            // Créneaux encore à venir : une demande à la demande ne doit pas
+            // tomber juste avant une distribution programmée.
+            feeder::Slot sl[feeder::MAX_SLOTS];
+            int nl = feeder::plan_parse(id(plan_str).c_str(), sl, feeder::MAX_SLOTS);
+            int next_slot = id(feeding_schedule).state
+                              ? feeder::minutes_before_next_slot(sl, nl, id(min_of_day))
+                              : -1;
             auto v = feeder::decide(id(feeding_distribution).state, id(tokens_centi),
                                     portions, id(now_e), id(last_feed_epoch),
-                                    id(min_interval));
+                                    id(min_interval), next_slot);
             id(last_verdict).publish_state(feeder::verdict_str(v));
             if (v != feeder::Verdict::OK) {
               id(last_error).publish_state(feeder::verdict_str(v));
@@ -300,10 +320,14 @@ api:
             id(pending_portions) = portions;
             id(pending_since) = id(now_e);
             id(pending_timed_out) = false;
+            id(pending_manual) = false;
             id(last_feed_epoch) = id(now_e);
             id(dispense_food).execute(portions);
 
-    # Distribution manuelle directe (bouton HA, hors quota caméra).
+    # Distribution manuelle directe (bouton HA).
+    # Bypass complet : ni quota, ni anti-glouton, et surtout on ne touche pas à
+    # last_feed_epoch. Un appui humain ne prolonge pas le blocage en cours et
+    # ne le réarme pas ; le cooldown existant garde son échéance.
     - service: dispense_food
       variables:
         portions: int
@@ -314,8 +338,10 @@ api:
             id(pending_portions) = portions;
             id(pending_since) = id(now_e);
             id(pending_timed_out) = false;
-            id(last_feed_epoch) = id(now_e);
+            id(pending_manual) = true;
             id(dispense_food).execute(portions);
+            ESP_LOGI("feed", "distribution manuelle: %d portion(s), ni quota ni anti-glouton",
+                     portions);
 
     # Compat : l'ancienne automatisation appelait ce service.
     - service: refresh_feed_plan
@@ -570,13 +596,24 @@ number:
     mode: box
 
 sensor:
+  # siid 4 / piid 4 = taille de portion cote MCU. Sa lecture ne vaut que
+  # pendant la distribution : au repos le MCU republie son reglage interne
+  # (5 portions), ce qui n'est pas la derniere quantite distribuee.
+  # On l'utilise en repli seulement, et on publie notre propre valeur.
   - platform: miot
     miot_siid: 4
     miot_piid: 4
     id: outfood_num
+    internal: true
+
+  - platform: template
     name: "Last Feed Amount"
+    id: last_feed_amount
     icon: mdi:food-apple
     unit_of_measurement: portions
+    accuracy_decimals: 0
+    lambda: return id(last_fed_portions);
+    update_interval: 60s
 
   - platform: miot
     miot_siid: 8
@@ -733,11 +770,21 @@ event:
     internal: true
     on_event:
       - lambda: |-
-          int amt = (int) id(outfood_num).state;
-          if (amt <= 0) amt = id(pending_portions);   // repli : le MCU n'a pas encore publié
+          // Quantite = celle demandee par l'ESP. outfood_num sert de repli :
+          // au repos le MCU y republie son reglage (5), pas la derniere dose.
+          int amt = id(pending_portions);
+          if (amt <= 0) amt = (int) id(outfood_num).state;
+          ESP_LOGI("feed", "confirmation: amt=%d pending=%d slot=%d manual=%d today_avant=%d",
+                   amt, id(pending_portions), id(pending_slot_id),
+                   (int) id(pending_manual), id(portions_dispensed_today));
+          id(last_fed_portions) = amt;
+          id(last_feed_amount).update();
 
-          // Débit réel du seau : seulement sur distribution constatée.
-          id(tokens_centi) = feeder::bucket_take(id(tokens_centi), amt);
+          // Débit réel du seau : seulement sur distribution constatée, et
+          // jamais pour un appui manuel (il ne consomme pas le quota 24 h).
+          if (!id(pending_manual))
+            id(tokens_centi) = feeder::bucket_take(id(tokens_centi), amt);
+          // Le total du jour, lui, compte tout ce qui est sorti.
           if (amt > 0) {
             id(portions_dispensed_today) += amt;
           }
@@ -759,7 +806,8 @@ event:
             id(last_feed_source).publish_state(
                 str_sprintf("Plan %d", id(pending_slot_id)));
           } else {
-            id(last_feed_source).publish_state("Demande externe");
+            id(last_feed_source).publish_state(
+                id(pending_manual) ? "Manuelle" : "Demande externe");
           }
           if (id(pending_timed_out)) {
             // Confirmation arrivée après le délai : on annule l'échec annoncé.
@@ -894,8 +942,13 @@ interval:
           }
 
           // 3. Changement de jour local : remise à zéro des statuts.
+          // Garde : au démarrage l'horloge n'est pas encore synchronisée, t vaut
+          // 1970 et la comparaison remettrait le total du jour à zéro à chaque
+          // redémarrage (et réarmerait tous les créneaux).
           int dk = t.year * 1000 + t.day_of_year;
-          if (dk != id(day_key)) {
+          if (t.year >= 2024 && dk != id(day_key)) {
+            ESP_LOGI("feed", "reset jour: an=%d dk=%d ancien=%d today=%d",
+                     t.year, dk, id(day_key), id(portions_dispensed_today));
             id(day_key) = dk;
             id(portions_dispensed_today) = 0;
             id(unsuccessful_today) = 0;
@@ -941,6 +994,7 @@ interval:
             id(pending_portions) = s[i].portions;
             id(pending_since) = id(now_e);
             id(pending_timed_out) = false;
+            id(pending_manual) = false;
             id(last_feed_epoch) = id(now_e);   // réservation : bloque le double tir
             s[i].status = 254;
             char out[feeder::PLAN_LEN];
