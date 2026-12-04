@@ -95,10 +95,18 @@ Two things that cost time and are worth writing down:
 
 ## Using it from the ESPHome dashboard
 
-`esphome/pet-feeder.yaml` is a single file with everything inlined: no
-`!include`, no package, one device entry. Copy it and `esphome/feeder_core.h`
-into the folder the dashboard scans (usually `config/`), and the device shows up
-in the list with a compile button.
+`esphome/pet-feeder.yaml` is the same firmware as `firmware/`, laid out for the
+web dashboard instead of the command line. Everything is inlined: no
+`!include`, no package, one device entry, and the five secrets referenced
+directly from `secrets.yaml`. The entities, services, decision loop and pin
+mapping are identical byte for byte, so what you validate in the dashboard is
+what the CLI builds. Keep `firmware/` as the source of truth and treat this copy
+as a generated view: change the firmware first, then regenerate this file.
+
+Copy it and `esphome/feeder_core.h` into the folder the dashboard scans
+(usually `config/`), and the device shows up in the list with a compile button.
+ESPHome cannot inline a C++ `includes:` target, so the header has to sit next to
+the YAML; that is the only reason this is two files and not one.
 
 It is deliberately build-only. The device name is `pet-feeder`, not `feeder`,
 and the static IP is `192.168.1.12`, which is outside the network this firmware
