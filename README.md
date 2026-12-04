@@ -62,6 +62,43 @@ That gives two numbers, and they are meant to differ. `dispensed_today` counts
 everything that came out since midnight, manual presses included. `portions_24h`
 is the rolling bucket, fed only by the schedule and the camera.
 
+## How the anti-gulp works
+
+The anti-gulp is a minimum delay between two distributions. It lives in the ESP,
+not in Home Assistant, so it keeps working while HA is down or restarting.
+
+The delay is the entity `number.<dev>_anti_glouton`, in whole minutes, from 1 to
+240, 30 by default. It is a box with step buttons rather than a slider, and it
+survives a reboot.
+
+It is measured on `last_feed_epoch`, which is written when the command is sent,
+not when the feeder confirms. A command in flight therefore already counts. That
+reservation is what stops the schedule and the camera from firing on top of each
+other: the second one arrives with the delay already started.
+
+The delay is checked in one place, `feeder::decide`, and every path goes through
+it. What differs is what happens after a refusal.
+
+- The camera, through `request_feed`, is simply refused. `last_verdict` says
+  `cooldown` if the last distribution is too recent, or `slot_soon` if a
+  scheduled slot is due within those same minutes. Nothing is dispensed and
+  nothing is queued.
+- The schedule is refused too if the delay has not elapsed, but the slot is not
+  lost: it stays due and the loop retries on every pass while it remains inside
+  its ten minute window (`grace_min`). Past that window it is marked missed. Only
+  a disabled distribution switch or an empty schedule marks it failed outright.
+
+A manual press never reads the delay. It dispatches, and it leaves
+`last_feed_epoch` untouched, so it neither shortens nor extends a cooldown already
+running. Pressing it twice in a row gives two doses, which is the point of a
+manual button.
+
+To see where the delay stands, read `last_verdict` and `last_error`. The ESP does
+not publish a countdown: the progress bar on the dashboard is a Home Assistant
+timer started by an automation when `last_verdict` turns `ok`, and skipped when
+`last_feed_source` is `Manuelle` since a manual press arms nothing. The bar is a
+display of the decision, never the decision itself.
+
 ## Layout
 
 ```
@@ -139,6 +176,13 @@ values before flashing for real.
 Checked with `esphome config` (`Configuration is valid!`) and `esphome compile`
 (`Successfully compiled program`, RAM 48.3 %, flash 46.6 %, 490 976 bytes) on
 ESPHome 2026.10.0.
+
+## Dashboard card
+
+[`lovelace/feeder-card.yaml`](lovelace/feeder-card.yaml) is the card this
+install runs: the anti-gulp countdown, the two totals, and the four buttons.
+The header lists the entities it expects and the one HACS resource it needs
+(`timer-bar-card`).
 
 ## Home Assistant compatibility
 

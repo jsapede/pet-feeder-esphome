@@ -1,0 +1,63 @@
+# Feeder card, as it runs on the dashboard.
+#
+# An `entities` card with three readings and four buttons. Paste it into a
+# dashboard with the raw configuration editor, or keep it in YAML mode.
+#
+# Prerequisites, all local to this install. Replace the ids with yours:
+#
+#   timer.minuteur_distribution_camera   visual countdown, purely decorative.
+#                                        Started by an automation when
+#                                        last_verdict turns ok, skipped when
+#                                        last_feed_source is Manuelle. The ESP
+#                                        never publishes a countdown.
+#   sensor.feeder_dispensed_today        everything out since midnight
+#   sensor.<room>_pet_feeder_portions_24h  rolling bucket, schedule and camera only
+#   switch.pet_feeder_feeding_distribution  master switch, off means no dispensing
+#   input_boolean.toggle_lovelace_sam_feeder
+#   input_boolean.toggle_lovelace_sam_camera
+#                                        local helper switches, used elsewhere in
+#                                        this dashboard
+#   script.distribution_manuelle_1_dose  calls esphome.<dev>_dispense_food with
+#                                        portions: 1, so the press ignores quota
+#                                        and anti-gulp
+#   input_boolean.toggle_lovelace_sam_chat
+#                                        shows or hides the whole card
+#
+# The bar needs the timer-bar-card resource from HACS:
+# https://github.com/rianadon/timer-bar-card
+
+type: entities
+entities:
+  - entity: timer.minuteur_distribution_camera
+    type: custom:timer-bar-card
+    state_color: true
+    name: Anti-glouton
+    icon: mdi:timer-sand
+  - entity: sensor.feeder_dispensed_today
+    name: Distribué aujourd'hui
+    icon: mdi:food
+  - entity: sensor.salle_a_manger_pet_feeder_portions_24h
+    name: Distribué sur 24 h
+    icon: mdi:history
+  - type: buttons
+    entities:
+      - entity: switch.pet_feeder_feeding_distribution
+        show_name: true
+        name: Auto
+        icon: mdi:cog-play
+      - entity: input_boolean.toggle_lovelace_sam_feeder
+        show_name: true
+        name: Planning
+        icon: mdi:calendar-text
+      - entity: input_boolean.toggle_lovelace_sam_camera
+        show_name: true
+        name: Camera
+        icon: mdi:cctv
+      - entity: script.distribution_manuelle_1_dose
+        show_name: true
+        name: Manuelle
+        icon: mdi:food-drumstick
+visibility:
+  - condition: state
+    entity: input_boolean.toggle_lovelace_sam_chat
+    state: "on"
