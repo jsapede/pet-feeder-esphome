@@ -89,34 +89,6 @@ Deux pièges rencontrés, notés pour la postérité :
   écoute sur **8266**, `ota: platform: esphome` sur **3232**. Tester le mauvais
   port donne `Connection refused` alors que l'OTA fonctionne.
 
-## secrets.yaml
-
-Aucun secret n'est versionné : les deux entrées tirent leurs valeurs de
-`secrets.yaml`, comme n'importe quel appareil ESPHome.
-
-Pour `feeder.yaml` (production) :
-
-```
-wifi_ssid
-wifi_password
-feeder_ap_password
-feeder_api_key          # 32 octets encodés en base64
-feeder_ota_password
-```
-
-Pour `feeder-dev.yaml`, les secrets de production ne sont jamais réutilisés :
-
-```
-wifi_ssid               # partagés
-wifi_password
-feeder_dev_ap_password
-feeder_dev_api_key      # 32 octets encodés en base64
-feeder_dev_ota_password
-```
-
-Génération d'une clé API valide : `openssl rand -base64 32`. ESPHome refuse une
-clé nulle ou de mauvaise longueur.
-
 ## Compatibilité Home Assistant
 
 Les `entity_id` sont dérivés du nom d'appareil. En production le nom reste
