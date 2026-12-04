@@ -55,6 +55,9 @@ docs/
   contrat-ha.md     entities and services HA and the card depend on
 patches/
   README.md         how to patch an upstream repo properly, if that ever comes up
+esphome/
+  pet-feeder.yaml   single-file build for the ESPHome dashboard
+  feeder_core.h     copy of the header the dashboard file includes
 ```
 
 ## Testing the logic without hardware
@@ -89,6 +92,23 @@ Two things that cost time and are worth writing down:
 - The OTA port depends on the declared platform. The legacy `ota` platform
   listens on **8266**, `ota: platform: esphome` on **3232**. Probing the wrong
   port returns `Connection refused` while OTA is in fact working.
+
+## Using it from the ESPHome dashboard
+
+`esphome/pet-feeder.yaml` is a single file with everything inlined: no
+`!include`, no package, one device entry. Copy it and `esphome/feeder_core.h`
+into the folder the dashboard scans (usually `config/`), and the device shows up
+in the list with a compile button.
+
+It is deliberately build-only. The device name is `pet-feeder`, not `feeder`,
+and the static IP is `192.168.1.12`, which is outside the network this firmware
+runs on. So a stray Install click finds nothing to flash instead of overwriting
+the feeder in service and recreating every Home Assistant entity. Change both
+values before flashing for real.
+
+Checked with `esphome config` (`Configuration is valid!`) and `esphome compile`
+(`Successfully compiled program`, RAM 48.3 %, flash 46.6 %, 490 976 bytes) on
+ESPHome 2026.10.0.
 
 ## Home Assistant compatibility
 

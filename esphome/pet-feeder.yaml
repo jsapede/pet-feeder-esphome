@@ -1,0 +1,1016 @@
+# =============================================================================
+# Distributeur de croquettes Xiaomi (mmgg.feeder.fi1) - firmware ESPHome
+#
+# Fichier autonome pour le tableau de bord ESPHome : copier ce fichier et
+# feeder_core.h dans le dossier de configuration (celui que scanne le
+# tableau de bord), puis le sélectionner et cliquer sur Install.
+#
+# Principe : l'ESP est la seule autorité. Le planning, le quota et
+# l'anti-glouton vivent ici ; le microcontrôleur du distributeur redevient un
+# simple actionneur.
+#
+# Secrets attendus dans le secrets.yaml du tableau de bord :
+#   wifi_ssid, wifi_password, feeder_ap_password,
+#   feeder_api_key (32 octets en base64), feeder_ota_password
+#
+# ATTENTION : le nom de l'appareil est fixe (pet-feeder). Ne pas flasher cet
+# appareil à la place d'un distributeur déjà en service sous un autre nom,
+# les entités Home Assistant seraient recréées.
+# =============================================================================
+
+substitutions:
+  device_name: pet-feeder
+  friendly_name: Pet Feeder
+  tz: Europe/Paris
+  # Adaptez à votre réseau.
+  static_ip: "192.168.1.12"
+  gateway: "192.168.1.1"
+  subnet: "255.255.255.0"
+  dns1: "192.168.1.1"
+  # Fenetre de rattrapage si l'ESP etait hors ligne a l'heure du creneau.
+  grace_min: "10"
+  # Capacite du seau a jetons = plafond de portions sur 24 h glissantes.
+  quota_portions: "25"
+  # Delai au-dela duquel une distribution commandee est consideree perdue.
+  feed_timeout_s: "60"
+  default_plan: "0,5,45,2,255 1,8,45,2,255 2,11,45,2,255 3,14,45,2,255 4,17,45,2,255 5,20,45,2,255"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  comment: "Xiaomi Smart Pet Feeder mmgg.feeder.fi1 - ESP souverain v2"
+  project:
+    name: "dhewg.esphome-miot"
+    version: "mmgg.feeder.fi1"
+  includes:
+    - feeder_core.h
+  on_boot:
+    priority: -100
+    then:
+      - delay: 5s
+      # Le MCU garde son planning éteint : l'ESP est la seule autorité.
+      - lambda: id(miot_main).queue_command("set_properties 5 5 0");
+      - delay: 2s
+      - lambda: |-
+          id(last_verdict).publish_state("idle");
+          id(last_error).publish_state("");
+          if (!id(last_feed_source).has_state())
+            id(last_feed_source).publish_state("aucune distribution depuis démarrage");
+          if (id(plan_schema_v) < 2) {
+            feeder::Slot sl[feeder::MAX_SLOTS];
+            int nl = feeder::plan_parse(id(plan_str).c_str(), sl, feeder::MAX_SLOTS);
+            for (int i = 0; i < nl; ++i)
+              if (!feeder::slot_empty(sl[i])) sl[i].status = 255;
+            char o[feeder::PLAN_LEN];
+            feeder::plan_format(sl, nl, o, sizeof o);
+            id(plan_str) = o;
+            id(plan_schema_v) = 2;
+            ESP_LOGI("plan", "migration des statuts: tous remis à « à venir »");
+          }
+      - component.update: raw_feed_plan
+
+# Composant MIoT amont, chargé tel quel : aucune copie locale, aucun patch.
+# Il fournit le dialogue série avec le MCU du distributeur.
+external_components:
+  source: github://dhewg/esphome-miot@main
+
+globals:
+  # Source de vérité du planning, au format exact attendu par la carte.
+  - id: plan_str
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 254
+    initial_value: '"${default_plan}"'
+
+  # Seau à jetons, en centièmes de portion (25 portions = 2500).
+  - id: tokens_centi
+    type: int32_t
+    restore_value: true
+    initial_value: "${quota_portions}00"
+  # Capacité du seau, pilotable depuis HA (number "Quota 24h").
+  - id: quota_centi
+    type: int32_t
+    restore_value: true
+    initial_value: "${quota_portions}00"
+  # Anti-glouton, en minutes, pilotable depuis HA (number "Anti-glouton").
+  - id: min_interval
+    type: int
+    restore_value: true
+    initial_value: "30"
+  - id: last_tick_epoch
+    type: int64_t
+    restore_value: true
+    initial_value: "0"
+
+  # Réservation d'anti-glouton : posée à l'envoi de la commande.
+  - id: last_feed_epoch
+    type: int64_t
+    restore_value: true
+    initial_value: "0"
+
+  # Compteurs de journée (remis à zéro au changement de jour local).
+  - id: portions_dispensed_today
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: day_key
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+  # Éphémères
+  - id: now_e
+    type: int64_t
+    restore_value: false
+    initial_value: "0"
+  - id: min_of_day
+    type: int
+    restore_value: false
+    initial_value: "-1"
+  # Minute du jour au premier démarrage : sert à ne pas déclarer « manqués »
+  # les créneaux déjà passés avant que ce firmware ne prenne la main.
+  - id: boot_min_of_day
+    type: int
+    restore_value: false
+    initial_value: "-1"
+  - id: pending_slot_id
+    type: int
+    restore_value: false
+    initial_value: "-1"
+  - id: pending_portions
+    type: int
+    restore_value: false
+    initial_value: "0"
+  # Horodatage de la commande en attente de confirmation (0 = rien en vol).
+  - id: pending_since
+    type: int64_t
+    restore_value: false
+    initial_value: "0"
+  # Une distribution a dépassé son délai mais reste corrigeable si le MCU
+  # confirme tardivement : on garde le créneau et les portions en attente.
+  - id: pending_timed_out
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  # Version du schéma de statuts. 2 = statuts gérés par ce firmware seul.
+  # Sert à effacer une fois les statuts hérités de V14.3 (qui affichait des
+  # échecs sur des créneaux jamais tentés).
+  - id: plan_schema_v
+    type: int
+    restore_value: true
+    initial_value: "0"
+  # Diagnostic : une distribution commandée mais jamais confirmée.
+  - id: last_feed_success
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: unsuccessful_today
+    type: int
+    restore_value: true
+    initial_value: "0"
+
+# Horloge : Home Assistant en priorité, SNTP de secours. C'est ce qui permet
+# de distribuer le planning même si Home Assistant est arrêté (contrairement
+# à la config d'origine qui dépendait entièrement de l'heure de HA).
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: ${tz}
+  # Secours : l'ESP garde l'heure même HA éteint.
+  - platform: sntp
+    id: ntp_time
+    timezone: ${tz}
+    servers:
+      - 0.fr.pool.ntp.org
+      - 1.fr.pool.ntp.org
+    update_interval: 30min
+
+# Pas de double précision sur ESP8266 : toute durée en secondes est un
+# int64_t explicite, jamais un double.
+esp8266:
+  board: esp_wroom_02
+  restore_from_flash: true
+
+logger:
+  level: INFO
+  baud_rate: 0
+  logs:
+    miot: WARN
+
+api:
+  encryption:
+    key: !secret feeder_api_key
+  reboot_timeout: 0s
+  services:
+    # --- Contrat de la carte ---------------------------------------------
+    - service: add_scheduled_feed
+      variables:
+        id: int
+        hour: int
+        minute: int
+        portions: int
+      then:
+        - lambda: |-
+            feeder::Slot s[feeder::MAX_SLOTS];
+            int n = feeder::plan_parse(id(plan_str).c_str(), s, feeder::MAX_SLOTS);
+            if (!feeder::plan_add(s, n, hour, minute, portions)) {
+              ESP_LOGW("plan", "add refusé (id=%d %02d:%02d x%d)", id, hour, minute, portions);
+              return;
+            }
+            char out[feeder::PLAN_LEN];
+            feeder::plan_format(s, n, out, sizeof out);
+            id(plan_str) = out;
+            id(raw_feed_plan).update();
+            ESP_LOGI("plan", "add %02d:%02d x%d -> %d entrées", hour, minute, portions, n);
+
+    - service: edit_scheduled_feed
+      variables:
+        id: int
+        hour: int
+        minute: int
+        portions: int
+      then:
+        - lambda: |-
+            feeder::Slot s[feeder::MAX_SLOTS];
+            int n = feeder::plan_parse(id(plan_str).c_str(), s, feeder::MAX_SLOTS);
+            if (!feeder::plan_edit(s, n, id, hour, minute, portions)) {
+              ESP_LOGW("plan", "edit refusé (id=%d)", id);
+              return;
+            }
+            char out[feeder::PLAN_LEN];
+            feeder::plan_format(s, n, out, sizeof out);
+            id(plan_str) = out;
+            id(raw_feed_plan).update();
+
+    - service: remove_scheduled_feed
+      variables:
+        id: int
+      then:
+        - lambda: |-
+            feeder::Slot s[feeder::MAX_SLOTS];
+            int n = feeder::plan_parse(id(plan_str).c_str(), s, feeder::MAX_SLOTS);
+            if (!feeder::plan_remove(s, n, id)) {
+              ESP_LOGW("plan", "remove refusé (id=%d)", id);
+              return;
+            }
+            char out[feeder::PLAN_LEN];
+            feeder::plan_format(s, n, out, sizeof out);
+            id(plan_str) = out;
+            id(raw_feed_plan).update();
+
+    - service: toggle_scheduled_feed
+      variables:
+        id: int
+      then:
+        - lambda: |-
+            feeder::Slot s[feeder::MAX_SLOTS];
+            int n = feeder::plan_parse(id(plan_str).c_str(), s, feeder::MAX_SLOTS);
+            if (!feeder::plan_toggle(s, n, id)) return;
+            char out[feeder::PLAN_LEN];
+            feeder::plan_format(s, n, out, sizeof out);
+            id(plan_str) = out;
+            id(raw_feed_plan).update();
+
+    # --- Demandes de distribution ----------------------------------------
+    # Appelée par HA sur détection caméra. L'ESP décide (quota + anti-glouton)
+    # et publie le verdict : HA n'a plus à porter la logique.
+    - service: request_feed
+      variables:
+        portions: int
+      then:
+        - lambda: |-
+            if (id(now_e) == 0) {   // horloge non synchronisée : ni quota ni cooldown fiables
+              id(last_verdict).publish_state("no_time");
+              id(last_error).publish_state("no_time: horloge non synchronisée");
+              ESP_LOGW("feed", "demande refusée: horloge non synchronisée");
+              return;
+            }
+            auto v = feeder::decide(id(feeding_distribution).state, id(tokens_centi),
+                                    portions, id(now_e), id(last_feed_epoch),
+                                    id(min_interval));
+            id(last_verdict).publish_state(feeder::verdict_str(v));
+            if (v != feeder::Verdict::OK) {
+              id(last_error).publish_state(feeder::verdict_str(v));
+              ESP_LOGW("feed", "demande %d portion(s) refusée: %s", portions,
+                       feeder::verdict_str(v));
+              return;
+            }
+            id(pending_slot_id) = -1;
+            id(pending_portions) = portions;
+            id(pending_since) = id(now_e);
+            id(pending_timed_out) = false;
+            id(last_feed_epoch) = id(now_e);
+            id(dispense_food).execute(portions);
+
+    # Distribution manuelle directe (bouton HA, hors quota caméra).
+    - service: dispense_food
+      variables:
+        portions: int
+      then:
+        - lambda: |-
+            if (!feeder::valid_portions(portions)) return;
+            id(pending_slot_id) = -1;
+            id(pending_portions) = portions;
+            id(pending_since) = id(now_e);
+            id(pending_timed_out) = false;
+            id(last_feed_epoch) = id(now_e);
+            id(dispense_food).execute(portions);
+
+    # Compat : l'ancienne automatisation appelait ce service.
+    - service: refresh_feed_plan
+      then:
+        - component.update: raw_feed_plan
+
+ota:
+  - platform: esphome
+    password: !secret feeder_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  manual_ip:
+    static_ip: ${static_ip}
+    gateway: ${gateway}
+    subnet: ${subnet}
+    dns1: ${dns1}
+  ap:
+    ssid: "Pet-Feeder Fallback Hotspot"
+    password: !secret feeder_ap_password
+
+# Point d'accès de secours : si le Wi-Fi tombe, l'appareil reste joignable
+# pour corriger le réseau sans le démonter.
+captive_portal:
+
+# Liaison série vers le MCU du distributeur (celle que parle le composant miot).
+uart:
+  tx_pin: GPIO15
+  rx_pin: GPIO13
+  baud_rate: 115200
+
+# Polling volontairement espacé (5 min) : les états du MCU changent rarement
+# et chaque requête génère du padding de trame dans les logs.
+miot:
+  id: miot_main
+  # Le MCU répond correctement à get_properties ; il ajoute seulement du
+  # padding en fin de trame (warnings « without component »). On interroge
+  # donc lentement pour rafraîchir les états sans noyer les logs.
+  miot_poll_interval: 300
+
+# ---------------------------------------------------------------------------
+# Entités — contrat HA + observabilité
+# ---------------------------------------------------------------------------
+switch:
+  - platform: template
+    id: feeding_schedule
+    name: "Feeding Schedule"
+    icon: mdi:calendar-clock
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+  - platform: template
+    id: feeding_distribution
+    name: "Feeding Distribution"
+    icon: mdi:clock-check-outline
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+  - platform: miot
+    miot_siid: 3
+    miot_piid: 1
+    miot_true: "1"
+    miot_false: "0"
+    name: "Indicator Lights"
+    icon: mdi:lightbulb
+    entity_category: config
+    miot_poll: false
+
+  - platform: miot
+    miot_siid: 6
+    miot_piid: 1
+    miot_true: "1"
+    miot_false: "0"
+    name: "Child Lock"
+    icon: mdi:lock
+    inverted: yes
+    entity_category: config
+    miot_poll: false
+
+binary_sensor:
+  # Conservé à l'identique (l'ancien firmware l'exposait déjà).
+  - platform: template
+    id: feed_success
+    name: "Feed Success"
+    icon: mdi:check-circle
+    device_class: running
+    lambda: return id(last_feed_success);
+
+  # Nouveau : une commande est partie mais le MCU n'a jamais confirmé.
+  - platform: template
+    id: feed_failed
+    name: "Feed Failed"
+    icon: mdi:alert-circle
+    device_class: problem
+    lambda: |-
+      return id(pending_since) > 0 && id(now_e) > id(pending_since) + ${feed_timeout_s};
+
+  - platform: miot
+    miot_siid: 4
+    miot_piid: 8
+    miot_true: "1"
+    miot_false: "0"
+    name: "Top Lid"
+    device_class: opening
+  - platform: miot
+    miot_siid: 4
+    miot_piid: 9
+    miot_true: "1"
+    miot_false: "0"
+    name: "Food Door"
+    device_class: opening
+
+text_sensor:
+  - platform: miot
+    miot_siid: 2
+    miot_piid: 1
+    name: "Faults"
+    icon: mdi:chili-alert
+    entity_category: diagnostic
+    filters:
+      - map:
+          - "0 -> No Faults"
+          - "1 -> OK"
+          - "3 -> Error"
+          - "5 -> Timeout"
+    on_raw_value:
+      - lambda: |-
+          if (x != "0" && x != "1")
+            id(last_error).publish_state(std::string("défaut MCU: ") + x);
+
+  - platform: miot
+    miot_siid: 2
+    miot_piid: 6
+    name: "Food Level"
+    icon: mdi:cup
+    filters:
+      - map:
+          - "0 -> Normal"
+          - "1 -> Low"
+          - "2 -> Empty"
+    on_raw_value:
+      - lambda: |-
+          if (x == "2")
+            id(last_error).publish_state("gamelle vide");
+          else if (x == "1")
+            id(last_error).publish_state("gamelle basse");
+
+  # Planning, dans le format exigé par la carte HA.
+  - platform: template
+    id: raw_feed_plan
+    name: "Raw Feed Plan"
+    icon: mdi:calendar-clock
+    update_interval: never
+    entity_category: diagnostic
+    lambda: return id(plan_str);
+
+  - platform: template
+    id: last_feed_source
+    name: "Last Feed Source"
+    icon: mdi:food-apple
+    update_interval: never
+    entity_category: diagnostic
+
+  - platform: template
+    id: last_verdict
+    name: "Last Verdict"
+    icon: mdi:gavel
+    update_interval: never
+    entity_category: diagnostic
+
+  # Décompte mm:ss de l'anti-glouton, pour l'afficheur Lovelace.
+  # Source de temps lue directement (pas now_e, rafraîchi toutes les 20 s).
+  - platform: template
+    id: antiglouton_mmss
+    name: "Anti-glouton mm:ss"
+    icon: mdi:timer-outline
+    update_interval: 1s
+    lambda: |-
+      time_t t_now = 0;
+      auto t = id(ha_time).now();
+      if (t.is_valid()) t_now = t.timestamp;
+      else {
+        auto t2 = id(ntp_time).now();
+        if (t2.is_valid()) t_now = t2.timestamp;
+      }
+      if (t_now == 0 || id(last_feed_epoch) == 0) return std::string("--:--");
+      int64_t left = (int64_t) id(min_interval) * 60 - ((int64_t) t_now - id(last_feed_epoch));
+      if (left <= 0) return std::string("00:00");
+      return str_sprintf("%02d:%02d", (int) (left / 60), (int) (left % 60));
+
+  # Dernière cause d'échec ou d'anomalie, lisible dans HA (et historisée).
+  - platform: template
+    id: last_error
+    name: "Last Error"
+    icon: mdi:alert
+    update_interval: never
+    entity_category: diagnostic
+
+  # Conservé à l'identique (l'ancien firmware l'exposait déjà).
+  - platform: template
+    id: device_timezone
+    name: "Device Timezone"
+    icon: mdi:clock
+    update_interval: 60s
+    entity_category: diagnostic
+    lambda: return std::string("${tz}");
+
+number:
+  - platform: template
+    id: quota_portions
+    name: "Quota 24h"
+    icon: mdi:gauge
+    min_value: 1
+    max_value: 60
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: ${quota_portions}
+    entity_category: config
+    unit_of_measurement: portions
+    mode: box
+    on_value:
+      - lambda: |-
+          id(quota_centi) = (int32_t)(x * 100);
+          if (id(tokens_centi) > id(quota_centi)) id(tokens_centi) = id(quota_centi);
+
+  - platform: template
+    id: min_interval_min
+    name: "Anti-glouton"
+    icon: mdi:timer-lock-outline
+    min_value: 1
+    max_value: 240
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 30
+    entity_category: config
+    unit_of_measurement: min
+    mode: box
+    on_value:
+      - lambda: id(min_interval) = (int) x;
+
+  # Conservé à l'identique (l'ancien firmware l'exposait déjà).
+  - platform: template
+    id: daily_total_reset
+    name: "Daily Total Reset Value"
+    min_value: 0
+    max_value: 50
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    entity_category: config
+    unit_of_measurement: portions
+    mode: box
+
+  - platform: template
+    id: dispense_amount
+    name: "Dispense Amount"
+    icon: mdi:food-apple
+    min_value: 1
+    max_value: 30
+    step: 1
+    optimistic: true
+    restore_value: false
+    initial_value: 1
+    entity_category: config
+    unit_of_measurement: portions
+    mode: box
+
+sensor:
+  - platform: miot
+    miot_siid: 4
+    miot_piid: 4
+    id: outfood_num
+    name: "Last Feed Amount"
+    icon: mdi:food-apple
+    unit_of_measurement: portions
+
+  - platform: miot
+    miot_siid: 8
+    miot_piid: 1
+    name: "Feeder Clean Timer"
+    unit_of_measurement: d
+    state_class: measurement
+    device_class: duration
+    icon: mdi:broom
+
+  - platform: miot
+    miot_siid: 11
+    miot_piid: 2
+    name: "Dessicant Replace Timer"
+    unit_of_measurement: d
+    state_class: measurement
+    device_class: duration
+    icon: mdi:air-filter
+
+  # Conservé : l'automatisation de distribution caméra compare ce capteur à 30.
+  - platform: template
+    id: remaining_time_until_next_feed
+    name: "Remaining Time Until Next Feed"
+    unit_of_measurement: "minutes"
+    accuracy_decimals: 0
+    icon: mdi:clock-time-five
+    update_interval: 1min
+    lambda: |-
+      if (id(min_of_day) < 0) return NAN;
+      if (!id(feeding_schedule).state) return 2880.0f;
+      feeder::Slot s[feeder::MAX_SLOTS];
+      int n = feeder::plan_parse(id(plan_str).c_str(), s, feeder::MAX_SLOTS);
+      int best = 48 * 60;
+      for (int i = 0; i < n; ++i) {
+        if (feeder::slot_empty(s[i])) continue;
+        int at = s[i].hour * 60 + s[i].minute;
+        if (at <= id(min_of_day)) at += 1440;
+        int diff = at - id(min_of_day);
+        if (diff < best) best = diff;
+      }
+      return (best < 48 * 60) ? (float) best : NAN;
+
+  # Temps restant de l'anti-glouton, en secondes entières.
+  # C'est la source de la barre Lovelace (remain_time: {state: true, units: seconds}).
+  - platform: template
+    id: antiglouton_restant_s
+    name: "Anti-glouton restant"
+    unit_of_measurement: s
+    accuracy_decimals: 0
+    icon: mdi:timer-sand
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: |-
+      if (id(last_feed_epoch) == 0) return 0.0f;
+      time_t t_now = 0;
+      auto t = id(ha_time).now();
+      if (t.is_valid()) t_now = t.timestamp;
+      else {
+        auto t2 = id(ntp_time).now();
+        if (t2.is_valid()) t_now = t2.timestamp;
+      }
+      if (t_now == 0) return 0.0f;
+      int64_t left = (int64_t) id(min_interval) * 60 - ((int64_t) t_now - id(last_feed_epoch));
+      return left > 0 ? (float) left : 0.0f;
+
+  - platform: template
+    id: unsuccessful_today_sensor
+    name: "Échecs de distribution"
+    accuracy_decimals: 0
+    icon: mdi:alert-circle-outline
+    unit_of_measurement: portions
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return id(unsuccessful_today);
+
+  # Conservés à l'identique, purement diagnostiques.
+  - platform: miot
+    id: mcu_timezone_offset
+    miot_siid: 9
+    miot_piid: 12
+    name: "MCU Timezone Offset"
+    icon: mdi:clock
+    unit_of_measurement: h
+    entity_category: diagnostic
+
+  - platform: miot
+    id: device_country
+    miot_siid: 9
+    miot_piid: 13
+    name: "Device Country"
+    icon: mdi:earth
+    entity_category: diagnostic
+    miot_poll: false
+    on_raw_value:
+      - lambda: |-
+          if (x == 255)
+            id(set_countrycode).execute(3);   // comme dans l'ancien firmware
+
+  - platform: template
+    id: dispensed_today
+    name: "Dispensed Today"
+    accuracy_decimals: 0
+    icon: mdi:food-apple
+    unit_of_measurement: portions
+    update_interval: 60s
+    lambda: return id(portions_dispensed_today);
+
+  # Cumul consommé sur la fenêtre glissante (capacité - jetons restants).
+  - platform: template
+    id: portions_24h
+    name: "Portions 24h"
+    accuracy_decimals: 0
+    icon: mdi:chart-timeline-variant
+    unit_of_measurement: portions
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return (id(quota_centi) - id(tokens_centi)) / 100.0f;
+
+  - platform: template
+    id: tokens_left
+    name: "Quota Restant"
+    accuracy_decimals: 1
+    icon: mdi:gauge
+    unit_of_measurement: portions
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return id(tokens_centi) / 100.0f;
+
+button:
+  - platform: template
+    name: "Dispense Food"
+    icon: mdi:food-apple
+    on_press:
+      - lambda: |-
+          int p = (int) id(dispense_amount).state;
+          if (!feeder::valid_portions(p)) return;
+          id(pending_slot_id) = -1;
+          id(pending_portions) = p;
+          id(pending_since) = id(now_e);
+          id(pending_timed_out) = false;
+          id(last_feed_epoch) = id(now_e);
+          id(dispense_food).execute(p);
+
+  - platform: miot
+    miot_siid: 8
+    miot_aiid: 1
+    name: "Reset Clean Timer"
+    icon: mdi:restart
+
+  - platform: miot
+    miot_siid: 11
+    miot_aiid: 1
+    name: "Reset Dessicant Timer"
+    icon: mdi:restart
+
+  - platform: template
+    name: "Reset Daily Total"
+    icon: mdi:counter
+    on_press:
+      - lambda: |-
+          int target = (int) id(daily_total_reset).state;
+          id(portions_dispensed_today) = target;
+          id(dispensed_today).publish_state((float) target);
+
+event:
+  - platform: template
+    id: feed_event
+    name: "Feed Event"
+    event_types: ["start", "stats", "success", "failed"]
+    icon: mdi:food-apple
+
+  - platform: miot
+    miot_siid: 4
+    miot_eiid: 1
+    id: feedsuccess_event
+    event_type: feedsuccess
+    internal: true
+    on_event:
+      - lambda: |-
+          int amt = (int) id(outfood_num).state;
+          if (amt <= 0) amt = id(pending_portions);   // repli : le MCU n'a pas encore publié
+
+          // Débit réel du seau : seulement sur distribution constatée.
+          id(tokens_centi) = feeder::bucket_take(id(tokens_centi), amt);
+          if (amt > 0) {
+            id(portions_dispensed_today) += amt;
+          }
+
+          // Statut du créneau à l'origine de la distribution.
+          if (id(pending_slot_id) >= 0) {
+            feeder::Slot s[feeder::MAX_SLOTS];
+            int n = feeder::plan_parse(id(plan_str).c_str(), s, feeder::MAX_SLOTS);
+            for (int i = 0; i < n; ++i) {
+              if (s[i].id == id(pending_slot_id)) {
+                s[i].status = (amt > 0) ? 0 : 1;
+                break;
+              }
+            }
+            char out[feeder::PLAN_LEN];
+            feeder::plan_format(s, n, out, sizeof out);
+            id(plan_str) = out;
+            id(raw_feed_plan).update();
+            id(last_feed_source).publish_state(
+                str_sprintf("Plan %d", id(pending_slot_id)));
+          } else {
+            id(last_feed_source).publish_state("Demande externe");
+          }
+          if (id(pending_timed_out)) {
+            // Confirmation arrivée après le délai : on annule l'échec annoncé.
+            if (id(unsuccessful_today) >= id(pending_portions))
+              id(unsuccessful_today) -= id(pending_portions);
+            id(pending_timed_out) = false;
+            ESP_LOGW("feed", "confirmation tardive: échec annulé");
+          }
+          id(pending_slot_id) = -1;
+          id(pending_portions) = 0;
+          id(pending_since) = 0;
+          id(pending_timed_out) = false;
+          id(last_feed_success) = true;
+          id(last_error).publish_state("");
+          id(last_verdict).publish_state("ok");
+          ESP_LOGI("feed", "distribution confirmée: %d portion(s), quota=%d", amt,
+                   id(tokens_centi));
+      - event.trigger:
+          id: feed_event
+          event_type: "success"
+      - component.update: dispensed_today
+      - component.update: portions_24h
+      - component.update: tokens_left
+
+  - platform: miot
+    miot_siid: 4
+    miot_eiid: 2
+    id: feedstats_event
+    event_type: feedstats
+    internal: true
+    on_event:
+      - event.trigger:
+          id: feed_event
+          event_type: "stats"
+
+  - platform: miot
+    miot_siid: 4
+    miot_eiid: 3
+    id: feedstart_event
+    event_type: feedstart
+    internal: true
+    on_event:
+      - event.trigger:
+          id: feed_event
+          event_type: "start"
+
+  - platform: miot
+    miot_siid: 9
+    miot_eiid: 1
+    id: power_loss
+    name: "Power Loss"
+    event_type: power_loss
+    icon: mdi:power-plug-off
+    on_event:
+      - lambda: id(last_error).publish_state("coupure de courant détectée par le MCU");
+
+# Scripts appelés par les services (API) et par la boucle de décision.
+script:
+  - id: set_countrycode
+    parameters:
+      countrycode: int
+    then:
+      lambda: id(miot_main).queue_command("action 9 5 13 %i", countrycode);
+
+  - id: dispense_food
+    mode: queued
+    parameters:
+      portions: int
+    then:
+      lambda: id(miot_main).queue_command("action 2 1 5 %i", portions);
+
+# ---------------------------------------------------------------------------
+# Boucle de décision : recharge du seau, déclenchement des créneaux du
+# planning, clôture des créneaux non confirmés. Une seule horloge, un seul
+# point d'entrée : c'est ici que tout se décide, aucune décision ailleurs.
+# ---------------------------------------------------------------------------
+interval:
+  - interval: 20s
+    then:
+      - lambda: |-
+          // 1. Heure : HA d'abord, SNTP en secours.
+          ESPTime t = id(ha_time).now();
+          if (!t.is_valid()) t = id(ntp_time).now();
+          if (!t.is_valid()) { id(min_of_day) = -1; return; }
+
+          id(now_e) = (int64_t) t.timestamp;
+          id(min_of_day) = t.hour * 60 + t.minute;
+          if (id(boot_min_of_day) < 0) id(boot_min_of_day) = id(min_of_day);
+
+          // 2. Recharge du seau (proportionnelle au temps écoulé).
+          if (id(last_tick_epoch) == 0) {
+            id(last_tick_epoch) = id(now_e);       // premier démarrage
+          } else if (id(now_e) > id(last_tick_epoch)) {
+            int64_t dt = id(now_e) - id(last_tick_epoch);
+            if (dt > 86400) dt = 86400;            // coupure longue : plein, pas d'abus
+            id(tokens_centi) = feeder::bucket_refill(id(tokens_centi), id(quota_centi), (uint32_t) dt);
+            id(last_tick_epoch) = id(now_e);
+          } else {
+            id(last_tick_epoch) = id(now_e);       // horloge revenue en arrière
+          }
+
+          // 2bis. Distribution commandée mais jamais confirmée.
+          if (id(pending_since) > 0 &&
+              id(now_e) > id(pending_since) + ${feed_timeout_s}) {
+            int lost = id(pending_portions) > 0 ? id(pending_portions) : 1;
+            id(unsuccessful_today) += lost;
+            id(last_feed_success) = false;
+            id(last_error).publish_state("pas de confirmation du MCU (timeout)");
+            id(last_verdict).publish_state("timeout");
+            ESP_LOGW("feed", "distribution non confirmée après %d s (%d portion(s))",
+                     ${feed_timeout_s}, lost);
+            // Le créneau concerné est marqué en échec pour la carte.
+            if (id(pending_slot_id) >= 0) {
+              feeder::Slot p[feeder::MAX_SLOTS];
+              int np = feeder::plan_parse(id(plan_str).c_str(), p, feeder::MAX_SLOTS);
+              for (int i = 0; i < np; ++i) {
+                if (p[i].id == id(pending_slot_id)) { p[i].status = 1; break; }
+              }
+              char outp[feeder::PLAN_LEN];
+              feeder::plan_format(p, np, outp, sizeof outp);
+              id(plan_str) = outp;
+              id(raw_feed_plan).update();
+            }
+            // On garde pending_slot_id/pending_portions : si le MCU confirme
+            // tardivement, le statut du créneau sera corrigé en 0.
+            id(pending_timed_out) = true;
+            id(pending_since) = 0;
+            id(feed_event).trigger("failed");
+            id(feed_success).publish_state(false);
+            id(feed_failed).publish_state(true);
+            id(dispensed_today).publish_state(id(portions_dispensed_today));
+          }
+
+          // 3. Changement de jour local : remise à zéro des statuts.
+          int dk = t.year * 1000 + t.day_of_year;
+          if (dk != id(day_key)) {
+            id(day_key) = dk;
+            id(portions_dispensed_today) = 0;
+            id(unsuccessful_today) = 0;
+            id(boot_min_of_day) = 0;
+            feeder::Slot s[feeder::MAX_SLOTS];
+            int n = feeder::plan_parse(id(plan_str).c_str(), s, feeder::MAX_SLOTS);
+            feeder::plan_reset_status(s, n);
+            char out[feeder::PLAN_LEN];
+            feeder::plan_format(s, n, out, sizeof out);
+            id(plan_str) = out;
+            id(raw_feed_plan).update();
+            ESP_LOGI("plan", "nouveau jour, statuts réarmés");
+          }
+
+          // 4. Créneaux dus.
+          if (!id(feeding_schedule).state) return;
+          feeder::Slot s[feeder::MAX_SLOTS];
+          int n = feeder::plan_parse(id(plan_str).c_str(), s, feeder::MAX_SLOTS);
+          for (int i = 0; i < n; ++i) {
+            if (!feeder::slot_due(s[i], id(min_of_day), ${grace_min})) continue;
+
+            auto v = feeder::decide(id(feeding_distribution).state, id(tokens_centi),
+                                    s[i].portions, id(now_e), id(last_feed_epoch),
+                                    id(min_interval));
+            id(last_verdict).publish_state(feeder::verdict_str(v));
+
+            if (v != feeder::Verdict::OK) {
+              // Quota/anti-glouton : on réessaiera dans la fenêtre de grâce.
+              // Refus définitif : le créneau est marqué en échec pour la carte.
+              if (v == feeder::Verdict::DISABLED || v == feeder::Verdict::BAD_AMOUNT) {
+                s[i].status = 1;
+                char out[feeder::PLAN_LEN];
+                feeder::plan_format(s, n, out, sizeof out);
+                id(plan_str) = out;
+                id(raw_feed_plan).update();
+              }
+              ESP_LOGW("feed", "créneau %02d:%02d refusé: %s", s[i].hour, s[i].minute,
+                       feeder::verdict_str(v));
+              continue;
+            }
+
+            id(pending_slot_id) = s[i].id;
+            id(pending_portions) = s[i].portions;
+            id(pending_since) = id(now_e);
+            id(pending_timed_out) = false;
+            id(last_feed_epoch) = id(now_e);   // réservation : bloque le double tir
+            s[i].status = 254;
+            char out[feeder::PLAN_LEN];
+            feeder::plan_format(s, n, out, sizeof out);
+            id(plan_str) = out;
+            id(raw_feed_plan).update();
+            id(dispense_food).execute(s[i].portions);
+            ESP_LOGI("feed", "créneau %02d:%02d -> %d portion(s)", s[i].hour, s[i].minute,
+                     s[i].portions);
+            break;   // un seul créneau par tour
+          }
+
+          // 5. Créneaux définitivement manqués : au-delà de la fenêtre de
+          // rattrapage, ils ne partiront plus. On les marque en échec pour que
+          // la carte dise la vérité au lieu d'afficher « à venir ».
+          bool missed = false;
+          for (int i = 0; i < n; ++i) {
+            if (feeder::slot_empty(s[i]) || s[i].status != 255) continue;
+            int at = s[i].hour * 60 + s[i].minute;
+            if (id(min_of_day) - at > ${grace_min} && at >= id(boot_min_of_day)) {
+              s[i].status = 1;
+              missed = true;
+              ESP_LOGW("plan", "créneau %02d:%02d manqué", s[i].hour, s[i].minute);
+            }
+          }
+          if (missed) {
+            char out[feeder::PLAN_LEN];
+            feeder::plan_format(s, n, out, sizeof out);
+            id(plan_str) = out;
+            id(raw_feed_plan).update();
+          }
