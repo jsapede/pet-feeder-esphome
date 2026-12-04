@@ -166,12 +166,56 @@ static void test_slot_due(void) {
   printf("slot_due: ok\n");
 }
 
+
+static void test_next_slot(void) {
+  Slot s[3];
+  int n = 0;
+  plan_add(s, n, 8, 45, 2);
+  plan_add(s, n, 14, 45, 2);
+  plan_add(s, n, 20, 45, 2);
+  assert(n == 3);
+
+  assert(minutes_before_next_slot(s, n, 8 * 60) == 45);      // 8h00 -> 8h45
+  assert(minutes_before_next_slot(s, n, 8 * 60 + 20) == 25);  // 8h20 -> 8h45
+  assert(minutes_before_next_slot(s, n, 8 * 60 + 45) == 0);   // pile dessus
+  assert(minutes_before_next_slot(s, n, 8 * 60 + 50) == 355); // apres -> 14h45
+  assert(minutes_before_next_slot(s, n, 21 * 60) == 705);     // 21h00 -> 8h45 lendemain
+
+  // Un creneau deja traite ou suspendu ne compte plus.
+  s[1].status = 0;
+  assert(minutes_before_next_slot(s, n, 9 * 60) == 705);      // 14h45 ignore -> 20h45
+  s[1].status = 255;
+
+  Slot vide[1];
+  assert(minutes_before_next_slot(vide, 0, 600) == -1);
+  printf("minutes_before_next_slot: ok\n");
+}
+
+static void test_decide_slot_soon(void) {
+  const int64_t now = 1000000;
+  // aucun historique, quota plein
+  assert(decide(true, 2500, 1, now, 0, 30, -1) == Verdict::OK);      // regle ignoree
+  assert(decide(true, 2500, 1, now, 0, 30, 45) == Verdict::OK);      // creneau loin
+  assert(decide(true, 2500, 1, now, 0, 30, 31) == Verdict::OK);      // juste au-dessus
+  assert(decide(true, 2500, 1, now, 0, 30, 30) == Verdict::SLOT_SOON); // a la limite
+  assert(decide(true, 2500, 1, now, 0, 30, 5) == Verdict::SLOT_SOON);
+  assert(decide(true, 2500, 1, now, 0, 30, 0) == Verdict::SLOT_SOON);
+
+  // le cooldown passe avant la regle du creneau
+  assert(decide(true, 2500, 1, now, now - 60, 30, 5) == Verdict::TOO_SOON);
+  // le quota passe apres la regle du creneau
+  assert(decide(true, 50, 1, now, 0, 30, 45) == Verdict::NO_TOKENS);
+  printf("decide/slot_soon: ok\n");
+}
+
 int main(void) {
   test_parse();
   test_edit();
   test_bucket();
   test_decide();
   test_slot_due();
+  test_next_slot();
+  test_decide_slot_soon();
   printf("TOUT OK\n");
   return 0;
 }

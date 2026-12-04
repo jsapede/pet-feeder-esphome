@@ -284,9 +284,16 @@ api:
               ESP_LOGW("feed", "demande refusée: horloge non synchronisée");
               return;
             }
+            // Créneaux encore à venir : une demande à la demande ne doit pas
+            // tomber juste avant une distribution programmée.
+            feeder::Slot sl[feeder::MAX_SLOTS];
+            int nl = feeder::plan_parse(id(plan_str).c_str(), sl, feeder::MAX_SLOTS);
+            int next_slot = id(feeding_schedule).state
+                              ? feeder::minutes_before_next_slot(sl, nl, id(min_of_day))
+                              : -1;
             auto v = feeder::decide(id(feeding_distribution).state, id(tokens_centi),
                                     portions, id(now_e), id(last_feed_epoch),
-                                    id(min_interval));
+                                    id(min_interval), next_slot);
             id(last_verdict).publish_state(feeder::verdict_str(v));
             if (v != feeder::Verdict::OK) {
               id(last_error).publish_state(feeder::verdict_str(v));
@@ -301,7 +308,10 @@ api:
             id(last_feed_epoch) = id(now_e);
             id(dispense_food).execute(portions);
 
-    # Distribution manuelle directe (bouton HA, hors quota caméra).
+    # Distribution manuelle directe (bouton HA).
+    # Bypass complet : ni quota, ni anti-glouton, et surtout on ne touche pas à
+    # last_feed_epoch. Un appui humain ne prolonge pas le blocage en cours et
+    # ne le réarme pas ; le cooldown existant garde son échéance.
     - service: dispense_food
       variables:
         portions: int
@@ -312,8 +322,8 @@ api:
             id(pending_portions) = portions;
             id(pending_since) = id(now_e);
             id(pending_timed_out) = false;
-            id(last_feed_epoch) = id(now_e);
             id(dispense_food).execute(portions);
+            ESP_LOGI("feed", "distribution manuelle: %d portion(s), cooldown inchangé", portions);
 
     # Compat : l'ancienne automatisation appelait ce service.
     - service: refresh_feed_plan
