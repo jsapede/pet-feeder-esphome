@@ -772,6 +772,9 @@ event:
           // au repos le MCU y republie son reglage (5), pas la derniere dose.
           int amt = id(pending_portions);
           if (amt <= 0) amt = (int) id(outfood_num).state;
+          ESP_LOGI("feed", "confirmation: amt=%d pending=%d slot=%d manual=%d today_avant=%d",
+                   amt, id(pending_portions), id(pending_slot_id),
+                   (int) id(pending_manual), id(portions_dispensed_today));
           id(last_fed_portions) = amt;
           id(last_feed_amount).update();
 
@@ -942,6 +945,8 @@ interval:
           // redémarrage (et réarmerait tous les créneaux).
           int dk = t.year * 1000 + t.day_of_year;
           if (t.year >= 2024 && dk != id(day_key)) {
+            ESP_LOGI("feed", "reset jour: an=%d dk=%d ancien=%d today=%d",
+                     t.year, dk, id(day_key), id(portions_dispensed_today));
             id(day_key) = dk;
             id(portions_dispensed_today) = 0;
             id(unsuccessful_today) = 0;
