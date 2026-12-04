@@ -487,26 +487,6 @@ text_sensor:
     update_interval: never
     entity_category: diagnostic
 
-  # Décompte mm:ss de l'anti-glouton, pour l'afficheur Lovelace.
-  # Source de temps lue directement (pas now_e, rafraîchi toutes les 20 s).
-  - platform: template
-    id: antiglouton_mmss
-    name: "Anti-glouton mm:ss"
-    icon: mdi:timer-outline
-    update_interval: 1s
-    lambda: |-
-      time_t t_now = 0;
-      auto t = id(ha_time).now();
-      if (t.is_valid()) t_now = t.timestamp;
-      else {
-        auto t2 = id(ntp_time).now();
-        if (t2.is_valid()) t_now = t2.timestamp;
-      }
-      if (t_now == 0 || id(last_feed_epoch) == 0) return std::string("--:--");
-      int64_t left = (int64_t) id(min_interval) * 60 - ((int64_t) t_now - id(last_feed_epoch));
-      if (left <= 0) return std::string("00:00");
-      return str_sprintf("%02d:%02d", (int) (left / 60), (int) (left % 60));
-
   # Dernière cause d'échec ou d'anomalie, lisible dans HA (et historisée).
   - platform: template
     id: last_error
@@ -636,29 +616,6 @@ sensor:
         if (diff < best) best = diff;
       }
       return (best < 48 * 60) ? (float) best : NAN;
-
-  # Temps restant de l'anti-glouton, en secondes entières.
-  # C'est la source de la barre Lovelace (remain_time: {state: true, units: seconds}).
-  - platform: template
-    id: antiglouton_restant_s
-    name: "Anti-glouton restant"
-    unit_of_measurement: s
-    accuracy_decimals: 0
-    icon: mdi:timer-sand
-    entity_category: diagnostic
-    update_interval: 10s
-    lambda: |-
-      if (id(last_feed_epoch) == 0) return 0.0f;
-      time_t t_now = 0;
-      auto t = id(ha_time).now();
-      if (t.is_valid()) t_now = t.timestamp;
-      else {
-        auto t2 = id(ntp_time).now();
-        if (t2.is_valid()) t_now = t2.timestamp;
-      }
-      if (t_now == 0) return 0.0f;
-      int64_t left = (int64_t) id(min_interval) * 60 - ((int64_t) t_now - id(last_feed_epoch));
-      return left > 0 ? (float) left : 0.0f;
 
   - platform: template
     id: unsuccessful_today_sensor
