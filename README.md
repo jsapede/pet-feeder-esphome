@@ -1,104 +1,105 @@
 # pet-feeder-esphome
 
-Firmware ESPHome pour le distributeur Xiaomi Smart Pet Food Feeder (`mmgg.feeder.fi1`),
-où **l'ESP est la seule autorité** : le planning, le quota et l'anti-glouton vivent
-dans l'ESP, et le microcontrôleur du distributeur redevient un simple actionneur.
+ESPHome firmware for the Xiaomi Smart Pet Food Feeder (`mmgg.feeder.fi1`). The ESP
+is the only authority: schedule, quota and anti-gulp live there, and the feeder's
+own MCU is reduced to an actuator that dispenses and reports its state.
 
-Ce dépôt est une réécriture de la configuration d'origine fournie par
-[esphome-miot](https://github.com/dhewg/esphome-miot), avec laquelle il partage le
-protocole de dialogue et les entités. Il reste compatible avec la carte Lovelace
-[dispenser-schedule-card](https://github.com/cristianchelu/dispenser-schedule-card).
+This repo reworks the configuration shipped with
+[esphome-miot](https://github.com/dhewg/esphome-miot). It speaks the same MIoT
+serial protocol, keeps the same entity names, and stays compatible with the
+[dispenser-schedule-card](https://github.com/cristianchelu/dispenser-schedule-card)
+Lovelace card without touching the card.
 
-## Origine, crédits et compatibilité
+## Upstream projects
 
-Rien de tout cela n'existerait sans deux projets amont :
+Three references, and what this repo takes from each.
 
-- **[dhewg/esphome-miot](https://github.com/dhewg/esphome-miot)** — le composant
-  ESPHome qui parle le protocole série MIoT, et la configuration de référence
+- **[dhewg/esphome-miot](https://github.com/dhewg/esphome-miot)**: the ESPHome
+  component that speaks the MIoT serial protocol, plus
   [`config/mmgg.feeder.fi1.yaml`](https://github.com/dhewg/esphome-miot/blob/main/config/mmgg.feeder.fi1.yaml)
-  dont ce firmware est dérivé. Le composant est chargé tel quel via
-  `external_components: source: github://dhewg/esphome-miot@main`, sans patch.
-- **[cristianchelu/dispenser-schedule-card](https://github.com/cristianchelu/dispenser-schedule-card)**
-  — la carte Lovelace qui affiche et édite le planning. Ce firmware **conserve
-  volontairement son contrat** (voir [docs/contrat-ha.md](docs/contrat-ha.md)) :
-  la carte fonctionne sans modification.
-- **[Spécification MIoT du modèle](https://home.miot-spec.com/spec/mmgg.feeder.fi1)**
-  — la référence des `siid`/`piid` utilisés ici, relevée dans
+  from which this firmware is derived. The component is pulled as-is through
+  `external_components: source: github://dhewg/esphome-miot@main`, with no patch.
+- **[cristianchelu/dispenser-schedule-card](https://github.com/cristianchelu/dispenser-schedule-card)**:
+  the Lovelace card that shows and edits the schedule. The firmware keeps its
+  contract on purpose (see [docs/contrat-ha.md](docs/contrat-ha.md)), so the card
+  runs unmodified.
+- **[MIoT spec for this model](https://home.miot-spec.com/spec/mmgg.feeder.fi1)**:
+  the source of truth for the `siid`/`piid` pairings used here, recorded in
   [docs/protocole-miot.md](docs/protocole-miot.md).
 
-## Ce qui change par rapport à la configuration d'origine
+## Differences from the upstream config
 
-| Point | Configuration amont | Ce dépôt |
+| Area | Upstream | This repo |
 |---|---|---|
-| Planning | écrit dans le MCU, relu par une trame opaque (`5/12`) | persisté en NVS dans l'ESP, au format de la carte |
-| Décodage du plan | `strtok`/`atoi` sur la trame du MCU | supprimé : plus de trame à interpréter |
-| Quota | compteur journalier remis à zéro à minuit | seau à jetons sur 24 h glissantes |
-| Heure | Home Assistant uniquement | Home Assistant, SNTP en secours |
-| Décision de distribuer | répartie entre HA et le MCU | une seule fonction, dans l'ESP (`feeder::decide`) |
-| Anti-glouton | timer Home Assistant | dans l'ESP, exposé en secondes et en `MM:SS` |
+| Schedule | written to the MCU, read back as an opaque frame (`5/12`) | stored in ESP NVS, in the card's own format |
+| Plan decoding | `strtok`/`atoi` over the MCU frame | removed: there is no frame to parse |
+| Quota | daily counter reset at midnight | token bucket over a rolling 24 h |
+| Clock | Home Assistant only | Home Assistant, SNTP as fallback |
+| Dispense decision | split between HA and the MCU | one function, in the ESP (`feeder::decide`) |
+| Anti-gulp | Home Assistant timer | in the ESP, exposed in seconds and as `MM:SS` |
 
-Le détail des décisions et de leurs raisons est dans [PLAN.md](PLAN.md).
+The decisions and the reasoning behind them are in [PLAN.md](PLAN.md).
 
-## Structure
+## Layout
 
 ```
 firmware/
-  feeder_core.h     logique métier pure (plan, seau à jetons, verdict), testable sans ESPHome
-  common.yaml       le firmware : entités, services, boucle de décision
-  feeder-dev.yaml   entrée de compilation sans secrets, à ne jamais flasher
-  feeder.yaml       entrée de production (utilise secrets.yaml)
+  feeder_core.h     pure logic (schedule, token bucket, verdict), no ESPHome dependency
+  common.yaml       the firmware: entities, services, decision loop
+  feeder-dev.yaml   build entry with no secrets, never flash it
+  feeder.yaml       production entry (reads secrets.yaml)
 tools/
-  test_core.cpp     vérification exécutable du core
+  test_core.cpp     runnable check of the core
 docs/
-  protocole-miot.md ce que le composant miot expose, avec des trames réelles
-  contrat-ha.md     entités et services dont dépendent HA et la carte
+  protocole-miot.md what the miot component actually exposes, with real frames
+  contrat-ha.md     entities and services HA and the card depend on
 patches/
-  README.md         comment corriger un dépôt amont proprement, si un jour c'est nécessaire
+  README.md         how to patch an upstream repo properly, if that ever comes up
 ```
 
-## Vérifier la logique sans matériel
+## Testing the logic without hardware
 
 ```bash
 cd tools
 g++ -std=c++17 -Wall -Wextra -I../firmware test_core.cpp -o /tmp/test_core && /tmp/test_core
 ```
 
-Doit afficher `TOUT OK`. Couvre le parsing du plan, les garde-fous d'édition, la
-monotonie du seau à jetons, les verdicts et la fenêtre de rattrapage.
+It prints `TOUT OK`. The check covers schedule parsing, the edit guards, token
+bucket monotonicity, the verdicts, and the catch-up window.
 
-## Compiler et flasher
+## Build and flash
 
-Copiez `firmware/` sur votre hôte ESPHome, puis :
+Copy `firmware/` to your ESPHome host, then:
 
 ```bash
-# validation du schéma et du C++
+# schema and C++ validation
 esphome config  feeder-dev.yaml
 esphome compile feeder-dev.yaml
 
-# production : renseignez d'abord secrets.yaml
+# production: fill in secrets.yaml first
 esphome compile feeder.yaml
-esphome upload  feeder.yaml --device <ip-du-distributeur>
+esphome upload  feeder.yaml --device <feeder-ip>
 ```
 
-Deux pièges rencontrés, notés pour la postérité :
+Two things that cost time and are worth writing down:
 
-- `esphome upload` **ne recompile pas** : il rejoue le dernier binaire. Après une
-  modification du YAML, toujours `compile` puis `upload`, sinon on reflashe
-  l'ancien firmware en croyant tester le nouveau.
-- Le port OTA dépend de la plateforme déclarée : l'ancienne plateforme `ota`
-  écoute sur **8266**, `ota: platform: esphome` sur **3232**. Tester le mauvais
-  port donne `Connection refused` alors que l'OTA fonctionne.
+- `esphome upload` does not recompile. It replays the last `firmware.bin`. After
+  a YAML change, run `compile` then `upload`, or you flash the old firmware while
+  believing you are testing the new one.
+- The OTA port depends on the declared platform. The legacy `ota` platform
+  listens on **8266**, `ota: platform: esphome` on **3232**. Probing the wrong
+  port returns `Connection refused` while OTA is in fact working.
 
-## Compatibilité Home Assistant
+## Home Assistant compatibility
 
-Les `entity_id` sont dérivés du nom d'appareil. En production le nom reste
-`feeder`, donc les entités existantes (`sensor.feeder_raw_feed_plan`,
-`switch.pet_feeder_feeding_distribution`, etc.) sont conservées et les
-automatisations continuent de fonctionner sans retouche. Voir
-[docs/contrat-ha.md](docs/contrat-ha.md) pour la liste exacte et les écarts.
+`entity_id` values derive from the device name. Production keeps the name
+`feeder`, so existing entities (`sensor.feeder_raw_feed_plan`,
+`switch.pet_feeder_feeding_distribution` and the rest) are preserved and
+automations keep working untouched. [docs/contrat-ha.md](docs/contrat-ha.md) has
+the exact list and the gaps.
 
-## Licence
+## License
 
-MIT, voir [LICENSE](LICENSE). Le composant `esphome-miot` et la carte
-`dispenser-schedule-card` restent sous leurs licences respectives ; ce dépôt ne
-les redistribue pas.
+MIT, see [LICENSE](LICENSE). The `esphome-miot` component and the
+`dispenser-schedule-card` keep their own licenses; this repo does not
+redistribute them.
