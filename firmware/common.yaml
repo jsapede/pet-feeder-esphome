@@ -321,7 +321,8 @@ api:
             int next_slot = id(feeding_schedule).state
                               ? feeder::minutes_before_next_slot(sl, nl, id(min_of_day))
                               : -1;
-            auto v = feeder::decide(id(feeding_distribution).state, id(tokens_centi),
+            auto v = feeder::decide(id(feeding_distribution).state,
+                                    id(quota_enabled).state ? id(tokens_centi) : 1000000,
                                     portions, id(now_e), id(last_feed_epoch),
                                     id(min_interval), next_slot);
             id(last_verdict).publish_state(feeder::verdict_str(v));
@@ -414,6 +415,16 @@ switch:
     id: feeding_distribution
     name: "Feeding Distribution"
     icon: mdi:clock-check-outline
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+  # Plafond 24 h actif ou non. Coupe uniquement le refus : le comptage du seau
+  # continue, donc les indicateurs restent justes. Ne touche pas l'anti-glouton.
+  - platform: template
+    id: quota_enabled
+    name: "Plafond 24h"
+    icon: mdi:gauge
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
     entity_category: config
@@ -892,6 +903,39 @@ button:
           id(portions_manual_today) = 0;
           id(dispensed_today).publish_state((float) target);
 
+  # Remise à zéro du compteur de la journée, tous postes confondus.
+  - platform: template
+    name: "RAZ total journalier"
+    icon: mdi:counter
+    on_press:
+      - lambda: |-
+          id(portions_dispensed_today) = 0;
+          id(portions_auto_today) = 0;
+          id(portions_manual_today) = 0;
+          id(unsuccessful_today) = 0;
+          id(dispensed_today).publish_state(0);
+          id(auto_today_sensor).publish_state(0);
+          id(manual_today_sensor).publish_state(0);
+          id(pct_day_auto).publish_state(0);
+          id(pct_day_manual).publish_state(0);
+          ESP_LOGI("feed", "RAZ: total journalier remis a zero");
+
+  # Remise à zéro du cumul glissant : les deux seaux repartent pleins.
+  - platform: template
+    name: "RAZ cumul 24h"
+    icon: mdi:gauge
+    on_press:
+      - lambda: |-
+          id(tokens_centi) = id(quota_centi);
+          id(tokens_manual_centi) = id(quota_centi);
+          id(portions_24h).publish_state(0);
+          id(manual_24h_sensor).publish_state(0);
+          id(total_24h_sensor).publish_state(0);
+          id(tokens_left).publish_state(id(quota_centi) / 100.0f);
+          id(pct_24h_auto).publish_state(0);
+          id(pct_24h_manual).publish_state(0);
+          ESP_LOGI("feed", "RAZ: cumul 24h remis a zero");
+
 event:
   - platform: template
     id: feed_event
@@ -1125,7 +1169,8 @@ interval:
           for (int i = 0; i < n; ++i) {
             if (!feeder::slot_due(s[i], id(min_of_day), ${grace_min})) continue;
 
-            auto v = feeder::decide(id(feeding_distribution).state, id(tokens_centi),
+            auto v = feeder::decide(id(feeding_distribution).state,
+                                    id(quota_enabled).state ? id(tokens_centi) : 1000000,
                                     s[i].portions, id(now_e), id(last_feed_epoch),
                                     id(min_interval));
             id(last_verdict).publish_state(feeder::verdict_str(v));
