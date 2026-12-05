@@ -53,9 +53,12 @@ production reste `feeder`, donc les `entity_id` ne bougent pas.
   les automatisations de présence globale et de mode vacances
   et les deux cartes : il doit rester l'interrupteur **général** (vacances,
   présence), ce que fait v2.
-- `sensor.feeder_dispensed_today` alimente un `utility_meter` « Portions
-  quotidiennes » et le helper `threshold` « limite distributeur croquettes »
-  (upper 24.0), lui-même lu par `automation.limitation_distributeur`.
+- `sensor.<dev>_total_journalier` alimente le helper `threshold` « limite
+  distributeur croquettes » (upper 24.0), lui-même lu par
+  `automation.alerte_distributeur_de_croquette_vide`. Le `utility_meter`
+  « Portions quotidiennes » a été supprimé le 2026-12-05 : le capteur porte
+  `state_class: total_increasing`, donc il joue lui-même le rôle de compteur
+  de service public.
 - Changer le `switch` de la carte vers `switch.feeder_feeding_schedule` est une
   modification de dashboard (deux blocs), pas de code.
 
@@ -66,8 +69,19 @@ production reste `feeder`, donc les `entity_id` ne bougent pas.
 | `sensor.<dev>_raw_feed_plan` | text_sensor | plan, format carte |
 | `switch.<dev>_feeding_schedule` | switch | planning actif |
 | `switch.<dev>_feeding_distribution` | switch | autorisation générale |
-| `sensor.<dev>_dispensed_today` | sensor | cumul du jour (compat) |
-| `sensor.<dev>_portions_24h` | sensor | consommé sur la fenêtre glissante |
+| `sensor.<dev>_total_journalier` | sensor `total_increasing` | total du jour, toutes origines |
+| `sensor.<dev>_auto_total_journalier` | sensor | part du planning et de la caméra, jour |
+| `sensor.<dev>_manuel_total_journalier` | sensor | part du bouton et du service, jour |
+| `sensor.<dev>_total_24h` | sensor | fenêtre glissante, toutes origines |
+| `sensor.<dev>_auto_total_24h` | sensor | fenêtre glissante, planning et caméra |
+| `sensor.<dev>_manuel_total_24h` | sensor | fenêtre glissante, origine manuelle |
+| `sensor.<dev>_auto_journalier` | sensor % | proportion automatique du jour |
+| `sensor.<dev>_manuel_journalier` | sensor % | proportion manuelle du jour |
+| `sensor.<dev>_auto_24h` | sensor % | proportion automatique sur 24 h |
+| `sensor.<dev>_manuel_24h` | sensor % | proportion manuelle sur 24 h |
+| `switch.<dev>_plafond_24h` | switch | coupe le refus sur le quota, comptage intact |
+| `button.<dev>_raz_total_journalier` | button | remet les compteurs du jour à zéro |
+| `button.<dev>_raz_cumul_24h` | button | remplit les deux seaux, cumul 24 h à zéro |
 | `sensor.<dev>_quota_restant` | sensor | jetons restants |
 | `number.<dev>_quota_24h` | number `mode: box` | capacité du seau, saisie entière (défaut 25) |
 | `number.<dev>_anti_glouton` | number `mode: box` | intervalle minimal entre deux distributions, minutes (défaut 30) |
@@ -111,16 +125,34 @@ complet :
   caméra ;
 - elle compte dans le total du jour, comme toute portion réellement sortie.
 
-## Deux compteurs, deux usages
+## Quatre compteurs, deux familles
 
-`dispensed_today` compte tout ce qui est sorti depuis minuit, appuis manuels
-compris. Il est persisté et remis à zéro au changement de jour local, jamais
-pendant un démarrage : l'horloge n'est pas encore synchronisée à ce moment-là, la
-comparaison exige donc une année plausible pour éviter un faux changement de jour
-qui effacerait le total et réarmerait tous les créneaux.
+Deux origines, chacune avec un compteur du jour et un seau glissant.
 
-`portions_24h` est le seau glissant sur 24 h. Seules la caméra et le planning le
-débitent.
+Automatique, alimenté par le planning et la caméra :
+
+- `total_journalier` moins `manuel_total_journalier`, dit `auto_total_journalier` ;
+- `auto_total_24h`, le seau débité par chacune de ces distributions. C'est le
+  seul compteur qui peut refuser une demande.
+
+Manuel, alimenté par le bouton natif et par le service `dispense_food` :
+
+- `manuel_total_journalier` ;
+- `manuel_total_24h`, seau de même capacité et de même recharge, jamais consulté
+  avant une distribution, donc purement informatif.
+
+`total_journalier` et `total_24h` sont les sommes, et les quatre proportions
+sont calculées sur ces sommes, avec 0 quand le dénominateur est nul.
+
+Les compteurs du jour sont persistés et remis à zéro au changement de jour
+local, jamais pendant un démarrage : l'horloge n'est pas encore synchronisée à
+ce moment-là, la comparaison exige donc une année plausible. Le changement de
+jour réarme aussi tous les statuts de créneaux, sans exception : un créneau
+marqué en échec la veille ne doit pas être condamné le lendemain, `slot_due`
+exigeant le statut 255.
+
+Les seaux ne sont pas remis à zéro à minuit, ils glissent sur 24 h. Le bouton
+`RAZ cumul 24h` les remplit à la demande.
 
 La quantité confirmée est celle que l'ESP a demandée. `outfood_num` (siid 4,
 piid 4) n'est qu'un repli : au repos le MCU y republie son réglage interne, qui
@@ -151,8 +183,8 @@ par la boucle, pour que la carte dise la vérité au lieu d'afficher « à venir
    tableaux de bord (`grep` sur `/opt/homeassistant/config`).
 2. La configuration réelle de la carte dans le dashboard (quel `switch` est
    câblé aujourd'hui, et si `actions.toggle` est utilisé).
-3. Les automatisations qui lisent `sensor.feeder_dispensed_today` (le sens
-   change : ce sera un cumul calendaire d'affichage, plus un moyen de limite).
+3. Les automatisations qui lisent le total du jour (le sens change : c'est un
+   cumul calendaire d'affichage, plus un moyen de limite).
 
 
 ## État après bascule (2026-12-04)

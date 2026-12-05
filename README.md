@@ -53,14 +53,67 @@ minutes ago (`cooldown`), or a scheduled slot is due within those same minutes
 (`slot_soon`). The second rule exists because the cat was getting a camera dose
 right before its scheduled one.
 
-A manual press is a full bypass. It dispenses, it counts in the daily total, and
-it changes nothing else: it does not touch the cooldown, so it does not extend or
-re-arm whatever is running, and it does not draw from the 24 h bucket, so the
-schedule and the camera lose nothing.
+A manual press is a full bypass. It dispenses, and it changes nothing else: it
+does not touch the cooldown, so it does not extend or re-arm whatever is running,
+and it does not draw from the automatic bucket, so the schedule and the camera
+lose nothing. The native button and the Home Assistant service follow the same
+path.
 
-That gives two numbers, and they are meant to differ. `dispensed_today` counts
-everything that came out since midnight, manual presses included. `portions_24h`
-is the rolling bucket, fed only by the schedule and the camera.
+That gives two families of counters, and they are meant to stay apart. Each one
+tracks the day since midnight and a rolling 24 h window.
+
+- Automatic: fed by the schedule and the camera. Its rolling bucket is the
+  limiter, so this is the only counter that can refuse a request.
+- Manual: fed by the native button and by the service call. Nothing limits it,
+  and its bucket never blocks anything, it only reports.
+
+The sum of the two is what the cat actually received.
+
+## Counters and sensors
+
+Everything is computed on the ESP. Home Assistant receives plain values and does
+no arithmetic of its own.
+
+Ten sensors, all named `Pet Feeder <label>`, all with the same unit, precision
+and icon family so they read as one block in the device page:
+
+- `Total journalier`, the daily total, all sources.
+- `Auto, total journalier` and `Manuel, total journalier`, the daily split.
+- `Total 24h`, `Auto, Total 24h` and `Manuel, Total 24h`, the rolling window.
+- `Auto, % journalier`, `Manuel, % journalier`, `Auto, % 24h` and `Manuel, % 24h`,
+  the shares. They return 0 when the denominator is 0.
+
+`Total journalier` carries `state_class: total_increasing`. Home Assistant treats
+the midnight reset as a counter rollover, the same way it handles a utility
+meter, so the long-term statistics stay correct without any helper in front of
+it.
+
+How the numbers move:
+
+- Every confirmed distribution adds its amount to the daily total and to the
+  counter of its origin. Nothing is counted at send time, only on the
+  `feedsuccess` confirmation from the MCU.
+- The automatic bucket is debited on each automatic distribution and refills
+  linearly over 24 h, at `quota` portions per day. `Auto, Total 24h` is what it
+  has given out, that is the capacity minus what is left.
+- The manual bucket follows the same recharge but is never checked before a
+  distribution. It only reports how much came from a human hand.
+- At local midnight the daily counters go back to zero and every slot status is
+  reset to pending, so a slot that failed yesterday is not condemned today. The
+  buckets are untouched, they slide on their own.
+
+Three controls, all from Home Assistant:
+
+- `Plafond 24h` switch. Turning it off removes only the quota refusal. The bucket
+  keeps being debited, so the counters stay truthful, and the anti-gulp still
+  applies. The schedule and the camera can then dispense without any ceiling.
+- `RAZ total journalier` button. Sets the daily total, both daily splits and the
+  failure count back to zero. The buckets are not touched.
+- `RAZ cumul 24h` button. Refills both buckets, so the 24 h counters and shares
+  go back to zero and the remaining quota returns to `quota`.
+
+The older `Reset Daily Total` button is still there. It does the same as
+`RAZ total journalier` with a configurable target value instead of zero.
 
 ## How the anti-gulp works
 
