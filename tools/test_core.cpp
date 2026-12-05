@@ -72,13 +72,13 @@ static void test_edit(void) {
   plan_toggle(s, n, 0);
   assert(s[0].status == 255);
 
-  // reset de minuit conserve les entrées suspendues
+  // Reset de minuit : tous les statuts repartent à venir, y compris un échec
+  // (1). Sinon le créneau ne se relance plus jamais, slot_due exigeant 255.
   s[0].status = 1;
   s[1].status = 0;
   plan_reset_status(s, n);
-  assert(s[0].status == 1);
+  assert(s[0].status == 255);
   assert(s[1].status == 255);
-  s[0].status = 255;
 
   assert(plan_remove(s, n, 0));
   assert(n == 1 && s[0].id == 1);

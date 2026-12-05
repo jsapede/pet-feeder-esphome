@@ -121,9 +121,12 @@ inline bool plan_toggle(Slot *s, int n, int id) {
   return false;
 }
 
+// Reset de minuit : tout créneau repart "à venir". Le statut ne doit pas
+// survivre à la journée, sinon un échec de la veille condamne le créneau pour
+// toujours (slot_due exige 255).
 inline void plan_reset_status(Slot *s, int n) {
   for (int i = 0; i < n; ++i)
-    if (s[i].status != 1) s[i].status = 255;   // conserve l'état "suspendu" manuel
+    s[i].status = 255;
 }
 
 // ---- Seau à jetons -------------------------------------------------------

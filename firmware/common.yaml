@@ -125,6 +125,23 @@ globals:
     type: int
     restore_value: true
     initial_value: "0"
+  # Le même total, séparé par origine : le programme (calendrier + caméra) et
+  # la main de l'humain (service HA ou bouton). Le manuel a son propre plafond
+  # 24 h, qui ne retire rien au programme.
+  - id: portions_auto_today
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: portions_manual_today
+    type: int
+    restore_value: true
+    initial_value: "0"
+  # Seau 24 h du manuel : informatif, il ne bloque jamais une distribution.
+  # Il se recharge sur la même horloge que le seau du programme.
+  - id: tokens_manual_centi
+    type: int32_t
+    restore_value: true
+    initial_value: "${quota_portions}00"
   - id: day_key
     type: int
     restore_value: true
@@ -687,25 +704,121 @@ sensor:
           if (x == 255)
             id(set_countrycode).execute(3);   // comme dans l'ancien firmware
 
+  # ---------------------------------------------------------------------------
+  # Comptage : un seul cadre, dix mesures homogènes (mêmes unités, même
+  # précision, même icône par famille, aucun entity_category pour qu'elles
+  # apparaissent ensemble dans l'appareil et non dans un sous-groupe).
+  # Tout est calculé ici, rien ne l'est côté Home Assistant.
+  # ---------------------------------------------------------------------------
   - platform: template
     id: dispensed_today
-    name: "Dispensed Today"
+    name: "Total journalier"
     accuracy_decimals: 0
     icon: mdi:food-apple
     unit_of_measurement: portions
     update_interval: 60s
     lambda: return id(portions_dispensed_today);
 
+  - platform: template
+    id: auto_today_sensor
+    name: "Auto, total journalier"
+    accuracy_decimals: 0
+    icon: mdi:calendar-check
+    unit_of_measurement: portions
+    update_interval: 60s
+    lambda: return id(portions_auto_today);
+
+  - platform: template
+    id: manual_today_sensor
+    name: "Manuel, total journalier"
+    accuracy_decimals: 0
+    icon: mdi:hand-back-right
+    unit_of_measurement: portions
+    update_interval: 60s
+    lambda: return id(portions_manual_today);
+
   # Cumul consommé sur la fenêtre glissante (capacité - jetons restants).
   - platform: template
     id: portions_24h
-    name: "Portions 24h"
+    name: "Auto, Total 24h"
     accuracy_decimals: 0
-    icon: mdi:chart-timeline-variant
+    icon: mdi:calendar-check
     unit_of_measurement: portions
-    entity_category: diagnostic
     update_interval: 60s
     lambda: return (id(quota_centi) - id(tokens_centi)) / 100.0f;
+
+  - platform: template
+    id: manual_24h_sensor
+    name: "Manuel, Total 24h"
+    accuracy_decimals: 0
+    icon: mdi:hand-back-right
+    unit_of_measurement: portions
+    update_interval: 60s
+    lambda: return (id(quota_centi) - id(tokens_manual_centi)) / 100.0f;
+
+  - platform: template
+    id: total_24h_sensor
+    name: "Total 24h"
+    accuracy_decimals: 0
+    icon: mdi:food-apple
+    unit_of_measurement: portions
+    update_interval: 60s
+    lambda: |-
+      float a = (id(quota_centi) - id(tokens_centi)) / 100.0f;
+      float m = (id(quota_centi) - id(tokens_manual_centi)) / 100.0f;
+      return a + m;
+
+  - platform: template
+    id: pct_day_auto
+    name: "Auto, % journalier"
+    accuracy_decimals: 0
+    icon: mdi:percent
+    unit_of_measurement: "%"
+    update_interval: 60s
+    lambda: |-
+      int total = id(portions_dispensed_today);
+      if (total <= 0) return 0.0f;
+      return 100.0f * id(portions_auto_today) / total;
+
+  - platform: template
+    id: pct_day_manual
+    name: "Manuel, % journalier"
+    accuracy_decimals: 0
+    icon: mdi:percent
+    unit_of_measurement: "%"
+    update_interval: 60s
+    lambda: |-
+      int total = id(portions_dispensed_today);
+      if (total <= 0) return 0.0f;
+      return 100.0f * id(portions_manual_today) / total;
+
+  - platform: template
+    id: pct_24h_auto
+    name: "Auto, % 24h"
+    accuracy_decimals: 0
+    icon: mdi:percent
+    unit_of_measurement: "%"
+    update_interval: 60s
+    lambda: |-
+      float a = (id(quota_centi) - id(tokens_centi)) / 100.0f;
+      float m = (id(quota_centi) - id(tokens_manual_centi)) / 100.0f;
+      float total = a + m;
+      if (total <= 0) return 0.0f;
+      return 100.0f * a / total;
+
+  - platform: template
+    id: pct_24h_manual
+    name: "Manuel, % 24h"
+    accuracy_decimals: 0
+    icon: mdi:percent
+    unit_of_measurement: "%"
+    update_interval: 60s
+    lambda: |-
+      float a = (id(quota_centi) - id(tokens_centi)) / 100.0f;
+      float m = (id(quota_centi) - id(tokens_manual_centi)) / 100.0f;
+      float total = a + m;
+      if (total <= 0) return 0.0f;
+      return 100.0f * m / total;
 
   - platform: template
     id: tokens_left
@@ -717,6 +830,23 @@ sensor:
     update_interval: 60s
     lambda: return id(tokens_centi) / 100.0f;
 
+  # Temps restant du blocage anti-glouton, en minutes. 0 = pas de blocage.
+  # Permet à Home Assistant d'armer sa barre quand un créneau du planning est
+  # refusé, pas seulement quand une distribution passe.
+  - platform: template
+    id: antiglouton_restant
+    name: "Anti-glouton restant"
+    accuracy_decimals: 1
+    icon: mdi:timer-sand
+    unit_of_measurement: min
+    update_interval: 20s
+    lambda: |-
+      if (id(last_feed_epoch) <= 0 || id(now_e) <= 0) return 0.0f;
+      int64_t rest = (int64_t) id(min_interval) * 60 -
+                     (id(now_e) - id(last_feed_epoch));
+      if (rest < 0) rest = 0;
+      return (float) rest / 60.0f;
+
 button:
   - platform: template
     name: "Dispense Food"
@@ -725,12 +855,15 @@ button:
       - lambda: |-
           int p = (int) id(dispense_amount).state;
           if (!feeder::valid_portions(p)) return;
+          // Même règle que la commande manuelle depuis HA : bypass de
+          // l'anti-glouton et du plafond 24 h, compté côté manuel.
           id(pending_slot_id) = -1;
           id(pending_portions) = p;
           id(pending_since) = id(now_e);
           id(pending_timed_out) = false;
-          id(last_feed_epoch) = id(now_e);
+          id(pending_manual) = true;
           id(dispense_food).execute(p);
+          ESP_LOGI("feed", "bouton: %d portion(s), bypass anti-glouton et quota", p);
 
   - platform: miot
     miot_siid: 8
@@ -751,6 +884,8 @@ button:
       - lambda: |-
           int target = (int) id(daily_total_reset).state;
           id(portions_dispensed_today) = target;
+          id(portions_auto_today) = target;
+          id(portions_manual_today) = 0;
           id(dispensed_today).publish_state((float) target);
 
 event:
@@ -778,12 +913,18 @@ event:
           id(last_fed_portions) = amt;
           id(last_feed_amount).update();
 
-          // Débit réel du seau : seulement sur distribution constatée, et
-          // jamais pour un appui manuel (il ne consomme pas le quota 24 h).
-          if (!id(pending_manual))
-            id(tokens_centi) = feeder::bucket_take(id(tokens_centi), amt);
-          // Le total du jour, lui, compte tout ce qui est sorti.
+          // Chaque origine a son compteur du jour et son seau 24 h. Le seau du
+          // manuel est informatif : il ne bloque jamais une distribution.
           if (amt > 0) {
+            if (id(pending_manual)) {
+              id(tokens_manual_centi) =
+                  feeder::bucket_take(id(tokens_manual_centi), amt);
+              id(portions_manual_today) += amt;
+            } else {
+              id(tokens_centi) = feeder::bucket_take(id(tokens_centi), amt);
+              id(portions_auto_today) += amt;
+            }
+            // Le total du jour, lui, compte tout ce qui est sorti.
             id(portions_dispensed_today) += amt;
           }
 
@@ -829,6 +970,14 @@ event:
       - component.update: dispensed_today
       - component.update: portions_24h
       - component.update: tokens_left
+      - component.update: auto_today_sensor
+      - component.update: manual_today_sensor
+      - component.update: manual_24h_sensor
+      - component.update: total_24h_sensor
+      - component.update: pct_day_auto
+      - component.update: pct_day_manual
+      - component.update: pct_24h_auto
+      - component.update: pct_24h_manual
 
   - platform: miot
     miot_siid: 4
@@ -902,6 +1051,7 @@ interval:
             int64_t dt = id(now_e) - id(last_tick_epoch);
             if (dt > 86400) dt = 86400;            // coupure longue : plein, pas d'abus
             id(tokens_centi) = feeder::bucket_refill(id(tokens_centi), id(quota_centi), (uint32_t) dt);
+            id(tokens_manual_centi) = feeder::bucket_refill(id(tokens_manual_centi), id(quota_centi), (uint32_t) dt);
             id(last_tick_epoch) = id(now_e);
           } else {
             id(last_tick_epoch) = id(now_e);       // horloge revenue en arrière
@@ -939,16 +1089,19 @@ interval:
             id(dispensed_today).publish_state(id(portions_dispensed_today));
           }
 
-          // 3. Changement de jour local : remise à zéro des statuts.
+          // 3. Changement de jour local : le total du jour ET le planning
+          // repartent de zéro. Un statut (0 confirmé ou 1 échec) ne survit pas
+          // à la journée, sinon slot_due (qui exige 255) ne le relance jamais.
           // Garde : au démarrage l'horloge n'est pas encore synchronisée, t vaut
-          // 1970 et la comparaison remettrait le total du jour à zéro à chaque
-          // redémarrage (et réarmerait tous les créneaux).
+          // 1970 et la comparaison remettrait tout à zéro à chaque redémarrage.
           int dk = t.year * 1000 + t.day_of_year;
           if (t.year >= 2024 && dk != id(day_key)) {
             ESP_LOGI("feed", "reset jour: an=%d dk=%d ancien=%d today=%d",
                      t.year, dk, id(day_key), id(portions_dispensed_today));
             id(day_key) = dk;
             id(portions_dispensed_today) = 0;
+            id(portions_auto_today) = 0;
+            id(portions_manual_today) = 0;
             id(unsuccessful_today) = 0;
             id(boot_min_of_day) = 0;
             feeder::Slot s[feeder::MAX_SLOTS];
