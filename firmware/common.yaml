@@ -716,6 +716,10 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:food-apple
     unit_of_measurement: portions
+    # Compteur de service public : il ne fait que monter, et Home Assistant
+    # traite la remise a zero de minuit comme un reset de compteur. C'est ce
+    # qui rend un utility_meter inutile devant lui.
+    state_class: total_increasing
     update_interval: 60s
     lambda: return id(portions_dispensed_today);
 
