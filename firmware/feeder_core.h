@@ -6,8 +6,9 @@
 // Deux invariants à ne jamais casser :
 //   1. Une chaîne de plan mal formée ne doit jamais corrompre l'état : le
 //      parseur s'arrête sur le premier enregistrement incomplet et sort.
-//   2. Le seau à jetons ne se recharge jamais d'un coup : la recharge est
-//      proportionnelle au temps écoulé, plafonnée à la capacité.
+//   2. Une distribution sort du cumul 24 h d'un coup, à son heure exacte,
+//      24 h après avoir eu lieu. Aucun prorata, aucune recharge continue :
+//      c'est un journal horodaté, pas un seau à jetons.
 //
 #include <cstdint>
 #include <cstdio>
@@ -129,27 +130,116 @@ inline void plan_reset_status(Slot *s, int n) {
     s[i].status = 255;
 }
 
-// ---- Seau à jetons -------------------------------------------------------
-// Jetons exprimés en centièmes de portion pour rester en arithmétique entière.
-// Recharge : capacité / 86400 par seconde. Conserve l'invariant
-// 0 <= tokens <= capacity quelle que soit la durée écoulée.
+// ---- Journal glissant 24 h -----------------------------------------------
+// On stocke l'horodatage exact de chaque distribution confirmée. Le cumul
+// 24 h est la somme des évènements postérieurs à now - 86400 : une entrée
+// sort de la somme d'un coup, à l'heure où elle a eu lieu, 24 h plus tôt.
+// C'est ce qui rend le cumul exact et le fait baisser même quand le chat
+// ne mange pas. Un seau à jetons, lui, oublie au prorata du temps.
+//
+// Capacité : 24 entrées couvrent 6 repas par jour plus les distributions
+// caméra. En cas de saturation, la plus ancienne est écrasée et l'appelant
+// en est averti (-1) pour le signaler dans le log.
 
-inline int32_t bucket_refill(int32_t tokens, int32_t capacity, uint32_t elapsed_s) {
-  if (capacity <= 0) return 0;
-  int64_t add = static_cast<int64_t>(capacity) * static_cast<int64_t>(elapsed_s) / 86400;
-  int64_t v = static_cast<int64_t>(tokens) + add;
-  if (v > capacity) v = capacity;
-  if (v < 0) v = 0;
-  return static_cast<int32_t>(v);
+constexpr int MAX_EVENTS = 24;
+constexpr size_t JOURNAL_LEN = 512;  // max_restore_data_length de la globale
+constexpr uint32_t WINDOW_S = 86400u;
+
+struct FeedEvent {
+  uint32_t ts = 0;       // epoch UTC, 0 = emplacement libre
+  uint8_t portions = 0;  // 1..9
+  bool manual = false;
+};
+
+// Somme des portions de la fenêtre, séparée par origine. Le manuel ne
+// consomme pas le quota du programme : il n'est là que pour l'affichage.
+inline int journal_sum(const FeedEvent *ev, int n, uint32_t now, bool manual) {
+  int total = 0;
+  for (int i = 0; i < n; ++i) {
+    if (ev[i].ts == 0 || ev[i].manual != manual) continue;
+    // Une horodate future (horloge revenue en arrière) reste dans la fenêtre.
+    if (now >= ev[i].ts && (uint32_t)(now - ev[i].ts) > WINDOW_S) continue;
+    total += ev[i].portions;
+  }
+  return total;
 }
 
-inline bool bucket_can_take(int32_t tokens, int portions) {
-  return tokens >= static_cast<int32_t>(portions) * 100;
+// Empile un évènement. Retourne l'index utilisé, ou -1 si la plus ancienne
+// a dû être écrasée (journal plein).
+inline int journal_push(FeedEvent *ev, int n, uint32_t ts, int portions, bool manual) {
+  if (n <= 0 || ts == 0) return -1;
+  int slot = -1;
+  for (int i = 0; i < n; ++i)
+    if (ev[i].ts == 0) {
+      slot = i;
+      break;
+    }
+  bool overwrote = false;
+  if (slot < 0) {
+    slot = 0;
+    for (int i = 1; i < n; ++i)
+      if (ev[i].ts < ev[slot].ts) slot = i;
+    overwrote = true;
+  }
+  ev[slot].ts = ts;
+  ev[slot].portions = (uint8_t)(portions > 0 ? (portions > 9 ? 9 : portions) : 1);
+  ev[slot].manual = manual;
+  return overwrote ? -1 : slot;
 }
 
-inline int32_t bucket_take(int32_t tokens, int portions) {
-  int32_t need = static_cast<int32_t>(portions) * 100;
-  return (tokens >= need) ? tokens - need : tokens;
+// Vide les entrées sorties de la fenêtre. Appelé avant d'écrire, pour que la
+// chaîne persistée ne contienne que les 24 h utiles.
+inline void journal_prune(FeedEvent *ev, int n, uint32_t now) {
+  for (int i = 0; i < n; ++i) {
+    if (ev[i].ts == 0) continue;
+    if (now >= ev[i].ts && (uint32_t)(now - ev[i].ts) > WINDOW_S) ev[i].ts = 0;
+  }
+}
+
+// Format persisté : "ts:portions:manuel;ts:portions:manuel". Compact, relu
+// au boot, et accepté tel quel par le service seed_journal.
+inline void journal_format(const FeedEvent *ev, int n, char *out, size_t outsz) {
+  if (outsz == 0) return;
+  out[0] = '\0';
+  size_t o = 0;
+  for (int i = 0; i < n; ++i) {
+    if (ev[i].ts == 0) continue;
+    int w = snprintf(out + o, outsz - o, "%s%u:%u:%u", o ? ";" : "",
+                     (unsigned)ev[i].ts, (unsigned)ev[i].portions,
+                     ev[i].manual ? 1u : 0u);
+    if (w < 0 || (size_t)w >= outsz - o) {
+      out[o] = '\0';
+      break;
+    }
+    o += (size_t)w;
+  }
+}
+
+// Relit le format ci-dessus. Chaque token est validé avant usage : une
+// chaîne tronquée ou corrompue s'arrête proprement sans planter l'ESP.
+inline int journal_parse(const char *s, FeedEvent *ev, int maxn) {
+  int n = 0;
+  if (s == nullptr) return 0;
+  const char *p = s;
+  while (*p && n < maxn) {
+    char *end = nullptr;
+    unsigned long ts = strtoul(p, &end, 10);
+    if (end == p || *end != ':') break;
+    p = end + 1;
+    unsigned long portions = strtoul(p, &end, 10);
+    if (end == p || *end != ':') break;
+    p = end + 1;
+    unsigned long manual = strtoul(p, &end, 10);
+    if (end == p) break;
+    p = end;
+    if (*p == ';') ++p;
+    if (ts == 0 || portions == 0) continue;
+    ev[n].ts = (uint32_t)ts;
+    ev[n].portions = (uint8_t)(portions > 9 ? 9 : portions);
+    ev[n].manual = manual != 0;
+    ++n;
+  }
+  return n;
 }
 
 // ---- Décision ------------------------------------------------------------
@@ -187,7 +277,8 @@ inline int minutes_before_next_slot(const Slot *s, int n, int min_of_day) {
 // now_s = epoch UTC ; last_s = epoch de la dernière distribution (0 = jamais)
 // next_slot_min = minutes avant le prochain créneau, -1 pour ignorer la règle
 // (le planificateur doit passer -1, sinon un créneau se bloquerait lui-même).
-inline Verdict decide(bool enabled, int32_t tokens, int portions, int64_t now_s,
+// remaining = portions encore disponibles sur la fenêtre de 24 h.
+inline Verdict decide(bool enabled, int remaining, int portions, int64_t now_s,
                       int64_t last_s, uint32_t min_interval_min,
                       int next_slot_min = -1) {
   if (!valid_portions(portions)) return Verdict::BAD_AMOUNT;
@@ -199,7 +290,7 @@ inline Verdict decide(bool enabled, int32_t tokens, int portions, int64_t now_s,
   // passer plutôt que de doubler la dose.
   if (next_slot_min >= 0 && next_slot_min <= static_cast<int>(min_interval_min))
     return Verdict::SLOT_SOON;
-  if (!bucket_can_take(tokens, portions)) return Verdict::NO_TOKENS;
+  if (remaining < portions) return Verdict::NO_TOKENS;
   return Verdict::OK;
 }
 

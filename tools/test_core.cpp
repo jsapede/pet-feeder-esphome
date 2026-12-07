@@ -93,52 +93,83 @@ static void test_edit(void) {
   printf("add/edit/remove/toggle: ok\n");
 }
 
-static void test_bucket(void) {
-  const int32_t cap = 2500;  // 25 portions
+static void test_journal(void) {
+  FeedEvent ev[MAX_EVENTS] = {};
+  const uint32_t t0 = 1700000000;
 
-  // plein : rien à prendre au-delà
-  assert(bucket_can_take(cap, 25));
-  assert(!bucket_can_take(cap, 26));
+  // Fenêtre vide
+  assert(journal_sum(ev, MAX_EVENTS, t0, false) == 0);
 
-  // une prise de 2 portions laisse 23
-  int32_t t = bucket_take(cap, 2);
-  assert(t == 2300);
-  assert(!bucket_can_take(t, 24));
-  assert(bucket_can_take(t, 23));
+  // Deux distributions auto, une manuelle
+  assert(journal_push(ev, MAX_EVENTS, t0 - 3600, 2, false) >= 0);
+  assert(journal_push(ev, MAX_EVENTS, t0 - 1800, 1, false) >= 0);
+  assert(journal_push(ev, MAX_EVENTS, t0 - 900, 1, true) >= 0);
+  assert(journal_sum(ev, MAX_EVENTS, t0, false) == 3);
+  assert(journal_sum(ev, MAX_EVENTS, t0, true) == 1);
 
-  // recharge proportionnelle : 1 h = 25/24 portions = ~104 centièmes
-  int32_t r = bucket_refill(2300, cap, 3600);
-  assert(r == 2300 + cap / 24);
+  // À 23 h, tout est encore dans la fenêtre
+  assert(journal_sum(ev, MAX_EVENTS, t0 + 22 * 3600, false) == 3);
 
-  // jamais au-delà de la capacité, jamais négatif
-  assert(bucket_refill(cap, cap, 86400) == cap);
-  assert(bucket_refill(0, cap, 86400) == cap);
-  assert(bucket_refill(0, cap, 0) == 0);
+  // À 24 h + 1 s, les entrées sortent une par une, à leur heure exacte
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 3600 + WINDOW_S + 1, false) == 1);
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 1800 + WINDOW_S + 1, false) == 0);
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 900 + WINDOW_S + 1, true) == 0);
 
-  // 24 h pleines rechargent exactement la capacité
-  assert(bucket_refill(0, cap, 86400) == cap);
+  // Le cumul décroît sans qu'aucune distribution n'ait eu lieu : c'est
+  // exactement ce qu'un seau à jetons ne savait pas faire.
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 100, false) == 3);
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 100 + WINDOW_S / 2, false) == 3);
 
-  // monotone : une recharge partielle ne dépasse jamais la capacité
-  for (uint32_t s = 0; s < 90000; s += 997)
-    assert(bucket_refill(1234, cap, s) <= cap);
-  printf("bucket: ok\n");
+  // Purge : la fenêtre vidée ne laisse plus rien à sommer
+  journal_prune(ev, MAX_EVENTS, t0 + 2 * WINDOW_S);
+  assert(journal_sum(ev, MAX_EVENTS, t0 + 2 * WINDOW_S, false) == 0);
+  assert(journal_sum(ev, MAX_EVENTS, t0 + 2 * WINDOW_S, true) == 0);
+
+  // Aller-retour texte : c'est ce qui survit au reboot
+  FeedEvent ev2[MAX_EVENTS] = {};
+  assert(journal_push(ev2, MAX_EVENTS, t0 - 7200, 2, false) >= 0);
+  assert(journal_push(ev2, MAX_EVENTS, t0 - 60, 1, true) >= 0);
+  char buf[JOURNAL_LEN];
+  journal_format(ev2, MAX_EVENTS, buf, sizeof buf);
+  FeedEvent ev3[MAX_EVENTS] = {};
+  int n = journal_parse(buf, ev3, MAX_EVENTS);
+  assert(n == 2);
+  assert(journal_sum(ev3, MAX_EVENTS, t0, false) == 2);
+  assert(journal_sum(ev3, MAX_EVENTS, t0, true) == 1);
+
+  // Une chaîne corrompue s'arrête proprement, sans rien inventer
+  FeedEvent ev4[MAX_EVENTS] = {};
+  assert(journal_parse("1700000000:2:0;17000", ev4, MAX_EVENTS) == 1);
+  assert(journal_sum(ev4, MAX_EVENTS, t0, false) == 2);
+  assert(journal_parse("", ev4, MAX_EVENTS) == 0);
+  assert(journal_parse(nullptr, ev4, MAX_EVENTS) == 0);
+
+  // Saturation : la plus ancienne est écrasée et l'appelant est averti
+  FeedEvent ev5[MAX_EVENTS] = {};
+  for (int i = 0; i < MAX_EVENTS; ++i)
+    assert(journal_push(ev5, MAX_EVENTS, t0 - 1000 + (uint32_t)i, 1, false) >= 0);
+  assert(journal_push(ev5, MAX_EVENTS, t0, 1, false) == -1);
+  assert(journal_sum(ev5, MAX_EVENTS, t0, false) == MAX_EVENTS);
+
+  printf("journal: ok\n");
 }
 
 static void test_decide(void) {
   const int64_t now = 1700000000;
 
-  assert(decide(true, 2500, 2, now, 0, 30) == Verdict::OK);
-  assert(decide(false, 2500, 2, now, 0, 30) == Verdict::DISABLED);
-  assert(decide(true, 2500, 0, now, 0, 30) == Verdict::BAD_AMOUNT);
-  assert(decide(true, 2500, 31, now, 0, 30) == Verdict::BAD_AMOUNT);
-  assert(decide(true, 100, 2, now, 0, 30) == Verdict::NO_TOKENS);
+  assert(decide(true, 25, 2, now, 0, 30) == Verdict::OK);
+  assert(decide(false, 25, 2, now, 0, 30) == Verdict::DISABLED);
+  assert(decide(true, 25, 0, now, 0, 30) == Verdict::BAD_AMOUNT);
+  assert(decide(true, 25, 31, now, 0, 30) == Verdict::BAD_AMOUNT);
+  assert(decide(true, 1, 2, now, 0, 30) == Verdict::NO_TOKENS);
+  assert(decide(true, 2, 2, now, 0, 30) == Verdict::OK);
 
   // anti-glouton : refus 29 min après, acceptation à 30 min
-  assert(decide(true, 2500, 2, now + 29 * 60, now, 30) == Verdict::TOO_SOON);
-  assert(decide(true, 2500, 2, now + 30 * 60, now, 30) == Verdict::OK);
+  assert(decide(true, 25, 2, now + 29 * 60, now, 30) == Verdict::TOO_SOON);
+  assert(decide(true, 25, 2, now + 30 * 60, now, 30) == Verdict::OK);
 
   // horloge revenue en arrière : pas de cooldown infini
-  assert(decide(true, 2500, 2, now - 60, now, 30) == Verdict::OK);
+  assert(decide(true, 25, 2, now - 60, now, 30) == Verdict::OK);
 
   // le quota est consulté avant le cooldown ? non : cooldown d'abord, mais
   // les deux refus sont distincts et stables
@@ -194,24 +225,24 @@ static void test_next_slot(void) {
 static void test_decide_slot_soon(void) {
   const int64_t now = 1000000;
   // aucun historique, quota plein
-  assert(decide(true, 2500, 1, now, 0, 30, -1) == Verdict::OK);      // regle ignoree
-  assert(decide(true, 2500, 1, now, 0, 30, 45) == Verdict::OK);      // creneau loin
-  assert(decide(true, 2500, 1, now, 0, 30, 31) == Verdict::OK);      // juste au-dessus
-  assert(decide(true, 2500, 1, now, 0, 30, 30) == Verdict::SLOT_SOON); // a la limite
-  assert(decide(true, 2500, 1, now, 0, 30, 5) == Verdict::SLOT_SOON);
-  assert(decide(true, 2500, 1, now, 0, 30, 0) == Verdict::SLOT_SOON);
+  assert(decide(true, 25, 1, now, 0, 30, -1) == Verdict::OK);      // regle ignoree
+  assert(decide(true, 25, 1, now, 0, 30, 45) == Verdict::OK);      // creneau loin
+  assert(decide(true, 25, 1, now, 0, 30, 31) == Verdict::OK);      // juste au-dessus
+  assert(decide(true, 25, 1, now, 0, 30, 30) == Verdict::SLOT_SOON); // a la limite
+  assert(decide(true, 25, 1, now, 0, 30, 5) == Verdict::SLOT_SOON);
+  assert(decide(true, 25, 1, now, 0, 30, 0) == Verdict::SLOT_SOON);
 
   // le cooldown passe avant la regle du creneau
-  assert(decide(true, 2500, 1, now, now - 60, 30, 5) == Verdict::TOO_SOON);
+  assert(decide(true, 25, 1, now, now - 60, 30, 5) == Verdict::TOO_SOON);
   // le quota passe apres la regle du creneau
-  assert(decide(true, 50, 1, now, 0, 30, 45) == Verdict::NO_TOKENS);
+  assert(decide(true, 0, 1, now, 0, 30, 45) == Verdict::NO_TOKENS);
   printf("decide/slot_soon: ok\n");
 }
 
 int main(void) {
   test_parse();
   test_edit();
-  test_bucket();
+  test_journal();
   test_decide();
   test_slot_due();
   test_next_slot();
