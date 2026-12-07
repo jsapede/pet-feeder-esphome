@@ -151,6 +151,23 @@ static void test_journal(void) {
   assert(journal_push(ev5, MAX_EVENTS, t0, 1, false) == -1);
   assert(journal_sum(ev5, MAX_EVENTS, t0, false) == MAX_EVENTS);
 
+
+  // Plus ancienne entrée de la fenêtre : c'est elle qui fixe l'instant de
+  // la prochaine baisse.
+  {
+    FeedEvent j[MAX_EVENTS] = {};
+    const uint32_t base = 1700000000;
+    assert(journal_oldest(j, MAX_EVENTS, base, false) == 0);
+    journal_push(j, MAX_EVENTS, base - 5000, 1, false);
+    journal_push(j, MAX_EVENTS, base - 7200, 2, false);
+    journal_push(j, MAX_EVENTS, base - 100, 1, true);
+    assert(journal_oldest(j, MAX_EVENTS, base, false) == base - 7200);
+    assert(journal_oldest(j, MAX_EVENTS, base, true) == base - 100);
+    // Une fois la plus ancienne sortie, c'est la suivante qui commande
+    assert(journal_oldest(j, MAX_EVENTS, base - 7200 + WINDOW_S + 1, false)
+           == base - 5000);
+  }
+
   printf("journal: ok\n");
 }
 

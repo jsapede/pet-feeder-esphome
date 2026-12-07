@@ -59,6 +59,14 @@ esphome:
             ESP_LOGI("plan", "migration des statuts: tous remis à « à venir »");
           }
       - component.update: raw_feed_plan
+      # Première publication des compteurs 24 h. Ensuite ils ne se
+      # republient qu'à une distribution, ou au timer d'éviction.
+      - component.update: portions_24h
+      - component.update: manual_24h_sensor
+      - component.update: total_24h_sensor
+      - component.update: tokens_left
+      - component.update: pct_24h_auto
+      - component.update: pct_24h_manual
 
 # Composant MIoT amont, chargé tel quel : aucune copie locale, aucun patch.
 # Il fournit le dialogue série avec le MCU du distributeur.
@@ -808,7 +816,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:calendar-check
     unit_of_measurement: portions
-    update_interval: 60s
     lambda: |-
       return feeder::journal_sum(id(feed_events).data(), feeder::MAX_EVENTS,
                                  (uint32_t) id(now_e), false);
@@ -819,7 +826,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:hand-back-right
     unit_of_measurement: portions
-    update_interval: 60s
     lambda: |-
       return feeder::journal_sum(id(feed_events).data(), feeder::MAX_EVENTS,
                                  (uint32_t) id(now_e), true);
@@ -830,7 +836,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:food-apple
     unit_of_measurement: portions
-    update_interval: 60s
     lambda: |-
       int a = feeder::journal_sum(id(feed_events).data(), feeder::MAX_EVENTS,
                                   (uint32_t) id(now_e), false);
@@ -868,7 +873,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:percent
     unit_of_measurement: "%"
-    update_interval: 60s
     lambda: |-
       float a = feeder::journal_sum(id(feed_events).data(), feeder::MAX_EVENTS,
                                     (uint32_t) id(now_e), false);
@@ -884,7 +888,6 @@ sensor:
     accuracy_decimals: 0
     icon: mdi:percent
     unit_of_measurement: "%"
-    update_interval: 60s
     lambda: |-
       float a = feeder::journal_sum(id(feed_events).data(), feeder::MAX_EVENTS,
                                     (uint32_t) id(now_e), false);
@@ -901,7 +904,6 @@ sensor:
     icon: mdi:gauge
     unit_of_measurement: portions
     entity_category: diagnostic
-    update_interval: 60s
     lambda: |-
       int used = feeder::journal_sum(id(feed_events).data(), feeder::MAX_EVENTS,
                                      (uint32_t) id(now_e), false);
@@ -1051,6 +1053,17 @@ event:
             id(portions_dispensed_today) += amt;
             if (slot < 0)
               ESP_LOGW("feed", "journal plein: plus ancienne distribution ecrasee");
+            // Publication immédiate des compteurs : rien ne tourne entre
+            // deux distributions.
+            id(portions_24h).update();
+            id(manual_24h_sensor).update();
+            id(total_24h_sensor).update();
+            id(tokens_left).update();
+            id(pct_24h_auto).update();
+            id(pct_24h_manual).update();
+            // Prochain instant où une entrée sortira de la fenêtre : c'est
+            // là, et pas toutes les minutes, que le cumul doit baisser.
+            id(journal_evict_arm).execute();
           }
 
           // Statut du créneau à l'origine de la distribution.
@@ -1153,6 +1166,43 @@ script:
     then:
       lambda: id(miot_main).queue_command("action 2 1 5 %i", portions);
 
+  # Arme un unique timer sur la plus ancienne distribution de la fenêtre :
+  # c'est l'instant exact où le cumul 24 h diminuera. Rien ne tourne entre
+  # deux distributions, et la baisse tombe à la seconde près.
+  - id: journal_evict_arm
+    mode: restart
+    then:
+      - lambda: |-
+          uint32_t now = (uint32_t) id(now_e);
+          if (now == 0) return;
+          static uint32_t s_now, s_delay;
+          s_now = now;
+          uint32_t a = feeder::journal_oldest(id(feed_events).data(),
+                                              feeder::MAX_EVENTS, now, false);
+          uint32_t m = feeder::journal_oldest(id(feed_events).data(),
+                                              feeder::MAX_EVENTS, now, true);
+          uint32_t oldest = (a == 0) ? m : (m == 0 ? a : (a < m ? a : m));
+          if (oldest == 0) return;
+          uint32_t due = oldest + feeder::WINDOW_S;
+          uint32_t delay = (due > s_now) ? (due - s_now) : 0;
+          if (delay < 1) delay = 1;
+          s_delay = delay;   // capturé par valeur dans le lambda du timer
+          id(journal_evict_timer).execute();
+          ESP_LOGI("feed", "journal 24h: prochaine baisse dans %u s", delay);
+
+  # Timer unique d'éviction : il ne fait que republier les compteurs, le
+  # purge du journal étant déjà fait par le tick de 20 s. Calculé depuis la
+  # plus ancienne distribution, jamais depuis une horloge périodique.
+  - id: journal_evict_timer
+    then:
+      - lambda: |-
+          id(portions_24h).update();
+          id(manual_24h_sensor).update();
+          id(total_24h_sensor).update();
+          id(tokens_left).update();
+          id(pct_24h_auto).update();
+          id(pct_24h_manual).update();
+
 # ---------------------------------------------------------------------------
 # Boucle de décision : recharge du seau, déclenchement des créneaux du
 # planning, clôture des créneaux non confirmés. Une seule horloge, un seul
@@ -1192,6 +1242,12 @@ interval:
               ESP_LOGI("feed",
                        "journal 24h: %d entree(s) sortie(s) de la fenetre",
                        before - after);
+              id(portions_24h).update();
+              id(manual_24h_sensor).update();
+              id(total_24h_sensor).update();
+              id(tokens_left).update();
+              id(pct_24h_auto).update();
+              id(pct_24h_manual).update();
             }
           }
 

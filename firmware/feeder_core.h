@@ -196,6 +196,19 @@ inline void journal_prune(FeedEvent *ev, int n, uint32_t now) {
   }
 }
 
+// Plus ancienne entrée encore dans la fenêtre. Retourne 0 s'il n'y en a
+// aucune. C'est elle qui décidera du prochain instant où le cumul doit
+// baisser : son horodatage + 24 h.
+inline uint32_t journal_oldest(const FeedEvent *ev, int n, uint32_t now, bool manual) {
+  uint32_t best = 0;
+  for (int i = 0; i < n; ++i) {
+    if (ev[i].ts == 0 || ev[i].manual != manual) continue;
+    if (now >= ev[i].ts && (uint32_t)(now - ev[i].ts) > WINDOW_S) continue;
+    if (best == 0 || ev[i].ts < best) best = ev[i].ts;
+  }
+  return best;
+}
+
 // Format persisté : "ts:portions:manuel;ts:portions:manuel". Compact, relu
 // au boot, et accepté tel quel par le service seed_journal.
 inline void journal_format(const FeedEvent *ev, int n, char *out, size_t outsz) {
