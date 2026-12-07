@@ -55,17 +55,33 @@ right before its scheduled one.
 
 A manual press is a full bypass. It dispenses, and it changes nothing else: it
 does not touch the cooldown, so it does not extend or re-arm whatever is running,
-and it does not draw from the automatic bucket, so the schedule and the camera
-lose nothing. The native button and the Home Assistant service follow the same
-path.
+and it does not count against the automatic 24 h total, so the schedule and the
+camera lose nothing. The native button and the Home Assistant service follow the
+same path.
+
+The schedule itself is exposed as `sensor.<dev>_raw_feed_plan`, one
+`id,hour,minute,portions,status` per slot. The status is what the Lovelace card
+reads, so the six cases are kept distinct:
+
+| Code | Meaning |
+| --- | --- |
+| `255` | Pending, not due yet |
+| `254` | Dispensing, command sent and waiting for the MCU |
+| `0` | Dispensed |
+| `1` | Failed, refused outright or never confirmed |
+| `2` | Ignored until tomorrow, the slot was created or moved to a past hour |
+| `3` | Abandoned by the anti-gulp, the retry window expired while a recent automatic distribution still blocked it |
+
+Codes `2` and `3` exist so the card can tell "nothing was expected today" and
+"the anti-gulp ate it" apart from a real failure.
 
 That gives two families of counters, and they are meant to stay apart. Each one
 tracks the day since midnight and a rolling 24 h window.
 
-- Automatic: fed by the schedule and the camera. Its rolling bucket is the
+- Automatic: fed by the schedule and the camera. Its rolling 24 h total is the
   limiter, so this is the only counter that can refuse a request.
 - Manual: fed by the native button and by the service call. Nothing limits it,
-  and its bucket never blocks anything, it only reports.
+  and its entries never enter the automatic total, they only report.
 
 The sum of the two is what the cat actually received.
 
@@ -93,11 +109,12 @@ How the numbers move:
 - Every confirmed distribution adds its amount to the daily total and to the
   counter of its origin. Nothing is counted at send time, only on the
   `feedsuccess` confirmation from the MCU.
-- The automatic bucket is debited on each automatic distribution and refills
-  linearly over 24 h, at `quota` portions per day. `Auto, Total 24h` is what it
-  has given out, that is the capacity minus what is left.
-- The manual bucket follows the same recharge but is never checked before a
-  distribution. It only reports how much came from a human hand.
+- Both 24 h windows are exact: every confirmed distribution is stored as one
+  timestamped event, and the total is the sum of the events still inside the
+  last 86400 seconds. An event drops out to the second when it reaches 24 h, so
+  the total can go down without anything being fed. No recharge, no rounding.
+- The automatic total is the only one compared against `quota`. The manual
+  events are kept apart and never consume it.
 - At local midnight the daily counters go back to zero and every slot status is
   reset to pending, so a slot that failed yesterday is not condemned today. The
   buckets are untouched, they slide on their own.
@@ -136,10 +153,12 @@ it. What differs is what happens after a refusal.
   `cooldown` if the last distribution is too recent, or `slot_soon` if a
   scheduled slot is due within those same minutes. Nothing is dispensed and
   nothing is queued.
-- The schedule is refused too if the delay has not elapsed, but the slot is not
-  lost: it stays due and the loop retries on every pass while it remains inside
-  its ten minute window (`grace_min`). Past that window it is marked missed. Only
-  a disabled distribution switch or an empty schedule marks it failed outright.
+- The schedule is refused too if the delay has not elapsed or if the 24 h
+  quota is full, but the slot is not lost: it stays due and the loop retries on
+  every pass for up to one hour (`report_min`). It fires on the first pass where
+  both checks pass, so a slot blocked by the quota leaves as soon as enough
+  events have expired. Past the hour it is marked abandoned. Only a disabled
+  distribution switch or an invalid amount marks it failed outright.
 
 A manual press never reads the delay. It dispatches, and it leaves
 `last_feed_epoch` untouched, so it neither shortens nor extends a cooldown already
@@ -236,6 +255,41 @@ ESPHome 2026.10.0.
 install runs: the anti-gulp countdown, the two totals, and the four buttons.
 The header lists the entities it expects and the one HACS resource it needs
 (`timer-bar-card`).
+
+The schedule is displayed with
+[dispenser-schedule-card](https://github.com/cristianchelu/dispenser-schedule-card).
+Use its `custom` device type rather than `xiaomi-smart-feeder`, because the
+built-in type has a fixed status table and cannot name codes `2` and `3`. Both
+the map and the display are plain YAML, so the card itself is never patched:
+
+```yaml
+device:
+  type: custom
+  entity: sensor.feeder_raw_feed_plan
+  status_pattern: "(?<id>[0-9]),(?<hour>[0-9]{1,3}),(?<minute>[0-9]{1,3}),(?<amount>[0-9]{1,3}),(?<status>[0-9]{1,3}),?"
+  status_map:
+    - "0 -> dispensed"
+    - "1 -> failed"
+    - "2 -> paused"
+    - "3 -> blocked"
+    - "254 -> dispensing"
+    - "255 -> pending"
+  max_entries: 10
+  max_amount: 30
+  min_amount: 1
+  step_amount: 1
+display:
+  paused:
+    icon: mdi:calendar-arrow-right
+    label: Tomorrow
+  blocked:
+    icon: mdi:weight-kilogram
+    label: Anti-gulp
+```
+
+Status names are free text. You can keep the canonical ones above and override
+their `label`, or put your own wording directly in `status_map` and reference it
+from `display`.
 
 ## Home Assistant compatibility
 

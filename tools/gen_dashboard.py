@@ -56,8 +56,9 @@ substitutions:
   gateway: "{gateway}"
   subnet: "255.255.255.0"
   dns1: "{gateway}"
-  # Fenetre de rattrapage si l'ESP etait hors ligne a l'heure du creneau.
-  grace_min: "10"
+  # Report maximal d'un creneau non servi : il repart des que le quota 24 h
+  # le permet, tant qu'on est dans la fenetre.
+  report_min: "60"
   # Capacite du seau a jetons = plafond de portions sur 24 h glissantes.
   quota_portions: "25"
   # Delai au-dela duquel une distribution commandee est consideree perdue.

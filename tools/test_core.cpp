@@ -66,6 +66,14 @@ static void test_edit(void) {
   assert(s[1].hour == 9 && s[1].minute == 15 && s[1].portions == 4);
   assert(!plan_edit(s, n, 7, 9, 0, 1));   // id inconnu
 
+  // Un créneau déjà distribué (254) le reste après édition : sinon le report
+  // d'une heure le rendrait de nouveau dû et la dose repartirait.
+  s[1].status = 254;
+  assert(plan_edit(s, n, 1, 10, 0, 4));
+  assert(s[1].status == 254);
+  assert(s[1].hour == 10);
+  s[1].status = 255;
+
   // toggle : 255 -> 1 -> 255
   plan_toggle(s, n, 0);
   assert(s[0].status == 1);
@@ -90,82 +98,111 @@ static void test_edit(void) {
   for (int i = 0; i < MAX_SLOTS; ++i) assert(plan_add(u, k, i, 0, 1));
   assert(!plan_add(u, k, 23, 0, 1));
   assert(k == MAX_SLOTS);
+  // Un créneau créé dans le passé est ignoré jusqu'au lendemain (statut 1),
+  // sinon la fenêtre de report le ferait tirer immédiatement.
+  Slot p2[MAX_SLOTS];
+  int q = 0;
+  assert(plan_add(p2, q, 5, 0, 2, 8 * 60));    // passé
+  assert(p2[0].status == 2);                   // ignoré, pas échec
+  assert(plan_add(p2, q, 12, 0, 2, 8 * 60));   // futur
+  assert(p2[1].status == 255);
+  assert(plan_edit(p2, q, p2[1].id, 6, 0, 2, 8 * 60));   // déplacé dans le passé
+  assert(p2[1].status == 2);
+
   printf("add/edit/remove/toggle: ok\n");
 }
 
 static void test_journal(void) {
   FeedEvent ev[MAX_EVENTS] = {};
   const uint32_t t0 = 1700000000;
+  const uint32_t H = 3600;
 
-  // Fenêtre vide
+  // Fenetre vide
   assert(journal_sum(ev, MAX_EVENTS, t0, false) == 0);
+  assert(journal_next_drop(ev, MAX_EVENTS, t0) == 0);
 
-  // Deux distributions auto, une manuelle
-  assert(journal_push(ev, MAX_EVENTS, t0 - 3600, 2, false) >= 0);
-  assert(journal_push(ev, MAX_EVENTS, t0 - 1800, 1, false) >= 0);
-  assert(journal_push(ev, MAX_EVENTS, t0 - 900, 1, true) >= 0);
+  // Deux distributions auto, une manuelle, toutes en moins de 3 h
+  assert(journal_push(ev, MAX_EVENTS, t0 - 9000, 2, false) >= 0);
+  assert(journal_push(ev, MAX_EVENTS, t0 - 5000, 1, false) >= 0);
+  assert(journal_push(ev, MAX_EVENTS, t0 - 500, 1, true) >= 0);
   assert(journal_sum(ev, MAX_EVENTS, t0, false) == 3);
   assert(journal_sum(ev, MAX_EVENTS, t0, true) == 1);
 
-  // À 23 h, tout est encore dans la fenêtre
-  assert(journal_sum(ev, MAX_EVENTS, t0 + 22 * 3600, false) == 3);
+  // Precision a la seconde : une entree de t0-9000 n'est plus comptee a
+  // t0-9000+86400, et elle l'est encore une seconde avant.
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 9000 + 86399, false) == 3);
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 9000 + 86400, false) == 1);
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 5000 + 86399, false) == 1);
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 5000 + 86400, false) == 0);
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 500 + 86399, true) == 1);
+  assert(journal_sum(ev, MAX_EVENTS, t0 - 500 + 86400, true) == 0);
 
-  // À 24 h + 1 s, les entrées sortent une par une, à leur heure exacte
-  assert(journal_sum(ev, MAX_EVENTS, t0 - 3600 + WINDOW_S + 1, false) == 1);
-  assert(journal_sum(ev, MAX_EVENTS, t0 - 1800 + WINDOW_S + 1, false) == 0);
-  assert(journal_sum(ev, MAX_EVENTS, t0 - 900 + WINDOW_S + 1, true) == 0);
+  // Le cumul decroit sans qu'aucune distribution n'ait eu lieu
+  assert(journal_sum(ev, MAX_EVENTS, t0 + 40 * H, false) == 0);
 
-  // Le cumul décroît sans qu'aucune distribution n'ait eu lieu : c'est
-  // exactement ce qu'un seau à jetons ne savait pas faire.
-  assert(journal_sum(ev, MAX_EVENTS, t0 - 100, false) == 3);
-  assert(journal_sum(ev, MAX_EVENTS, t0 - 100 + WINDOW_S / 2, false) == 3);
-
-  // Purge : la fenêtre vidée ne laisse plus rien à sommer
-  journal_prune(ev, MAX_EVENTS, t0 + 2 * WINDOW_S);
-  assert(journal_sum(ev, MAX_EVENTS, t0 + 2 * WINDOW_S, false) == 0);
-  assert(journal_sum(ev, MAX_EVENTS, t0 + 2 * WINDOW_S, true) == 0);
-
-  // Aller-retour texte : c'est ce qui survit au reboot
-  FeedEvent ev2[MAX_EVENTS] = {};
-  assert(journal_push(ev2, MAX_EVENTS, t0 - 7200, 2, false) >= 0);
-  assert(journal_push(ev2, MAX_EVENTS, t0 - 60, 1, true) >= 0);
-  char buf[JOURNAL_LEN];
-  journal_format(ev2, MAX_EVENTS, buf, sizeof buf);
-  FeedEvent ev3[MAX_EVENTS] = {};
-  int n = journal_parse(buf, ev3, MAX_EVENTS);
-  assert(n == 2);
-  assert(journal_sum(ev3, MAX_EVENTS, t0, false) == 2);
-  assert(journal_sum(ev3, MAX_EVENTS, t0, true) == 1);
-
-  // Une chaîne corrompue s'arrête proprement, sans rien inventer
-  FeedEvent ev4[MAX_EVENTS] = {};
-  assert(journal_parse("1700000000:2:0;17000", ev4, MAX_EVENTS) == 1);
-  assert(journal_sum(ev4, MAX_EVENTS, t0, false) == 2);
-  assert(journal_parse("", ev4, MAX_EVENTS) == 0);
-  assert(journal_parse(nullptr, ev4, MAX_EVENTS) == 0);
-
-  // Saturation : la plus ancienne est écrasée et l'appelant est averti
-  FeedEvent ev5[MAX_EVENTS] = {};
-  for (int i = 0; i < MAX_EVENTS; ++i)
-    assert(journal_push(ev5, MAX_EVENTS, t0 - 1000 + (uint32_t)i, 1, false) >= 0);
-  assert(journal_push(ev5, MAX_EVENTS, t0, 1, false) == -1);
-  assert(journal_sum(ev5, MAX_EVENTS, t0, false) == MAX_EVENTS);
-
-
-  // Plus ancienne entrée de la fenêtre : c'est elle qui fixe l'instant de
-  // la prochaine baisse.
+  // A la minute pres : un evenement a 10 h 05 sort a 10 h 05, pas a 10 h 00
   {
     FeedEvent j[MAX_EVENTS] = {};
-    const uint32_t base = 1700000000;
-    assert(journal_oldest(j, MAX_EVENTS, base, false) == 0);
-    journal_push(j, MAX_EVENTS, base - 5000, 1, false);
-    journal_push(j, MAX_EVENTS, base - 7200, 2, false);
-    journal_push(j, MAX_EVENTS, base - 100, 1, true);
-    assert(journal_oldest(j, MAX_EVENTS, base, false) == base - 7200);
-    assert(journal_oldest(j, MAX_EVENTS, base, true) == base - 100);
-    // Une fois la plus ancienne sortie, c'est la suivante qui commande
-    assert(journal_oldest(j, MAX_EVENTS, base - 7200 + WINDOW_S + 1, false)
-           == base - 5000);
+    uint32_t t = 1700000000;              // peu importe l heure reelle
+    journal_push(j, MAX_EVENTS, t - 300, 1, false);   // il y a 5 min
+    assert(journal_sum(j, MAX_EVENTS, t - 300 + 86399, false) == 1);
+    assert(journal_sum(j, MAX_EVENTS, t - 300 + 86400, false) == 0);
+  }
+
+  // Instant de la prochaine baisse, a la seconde
+  {
+    FeedEvent j[MAX_EVENTS] = {};
+    journal_push(j, MAX_EVENTS, t0 - 5000, 1, false);
+    journal_push(j, MAX_EVENTS, t0 - 500, 1, false);
+    assert(journal_next_drop(j, MAX_EVENTS, t0) == t0 - 5000 + 86400);
+    uint32_t after = t0 - 5000 + 86400;
+    assert(journal_next_drop(j, MAX_EVENTS, after) == t0 - 500 + 86400);
+  }
+
+  // Aller-retour texte : c'est ce qui survit au reboot
+  {
+    FeedEvent a[MAX_EVENTS] = {};
+    journal_push(a, MAX_EVENTS, t0 - 7200, 2, false);
+    journal_push(a, MAX_EVENTS, t0 - 60, 1, true);
+    char buf[JOURNAL_LEN];
+    journal_format(a, MAX_EVENTS, buf, sizeof buf);
+    FeedEvent b[MAX_EVENTS] = {};
+    assert(journal_parse(buf, b, MAX_EVENTS) == 2);
+    assert(journal_sum(b, MAX_EVENTS, t0, false) == 2);
+    assert(journal_sum(b, MAX_EVENTS, t0, true) == 1);
+    // Les horodatages eux-memes sont restitues a la seconde
+    assert(journal_next_drop(b, MAX_EVENTS, t0) == t0 - 7200 + 86400);
+  }
+
+  // Une journee chargee tient dans JOURNAL_LEN
+  {
+    FeedEvent c[MAX_EVENTS] = {};
+    for (uint32_t k = 0; k < 16; ++k) journal_push(c, MAX_EVENTS, t0 - k * 3600, 9, false);
+    char buf[JOURNAL_LEN];
+    journal_format(c, MAX_EVENTS, buf, sizeof buf);
+    assert(strlen(buf) < JOURNAL_LEN);
+    FeedEvent d[MAX_EVENTS] = {};
+    int n = journal_parse(buf, d, MAX_EVENTS);
+    assert(n == 16);
+    assert(journal_sum(d, MAX_EVENTS, t0, false) == 144);
+  }
+
+  // Une chaine corrompue s'arrete proprement, sans rien inventer
+  {
+    FeedEvent j[MAX_EVENTS] = {};
+    assert(journal_parse("1700000000;60:2:0;bad", j, MAX_EVENTS) == 1);
+    assert(journal_parse("", j, MAX_EVENTS) == 0);
+    assert(journal_parse(nullptr, j, MAX_EVENTS) == 0);
+    assert(journal_parse("0;0:1:0", j, MAX_EVENTS) == 0);
+  }
+
+  // Saturation : la plus ancienne est ecrasee et l'appelant est averti
+  {
+    FeedEvent j[MAX_EVENTS] = {};
+    for (int i = 0; i < MAX_EVENTS; ++i)
+      assert(journal_push(j, MAX_EVENTS, t0 - 1000 + (uint32_t)i, 1, false) >= 0);
+    assert(journal_push(j, MAX_EVENTS, t0, 1, false) == -1);
+    assert(journal_sum(j, MAX_EVENTS, t0, false) == MAX_EVENTS);
   }
 
   printf("journal: ok\n");
@@ -191,6 +228,9 @@ static void test_decide(void) {
   // le quota est consulté avant le cooldown ? non : cooldown d'abord, mais
   // les deux refus sont distincts et stables
   assert(decide(true, 0, 2, now + 10 * 60, now, 30) == Verdict::TOO_SOON);
+  // les manuelles ne passent pas par decide(); un automatique, si
+  assert(decide(true, 10, 2, 1000, 990, 30) == Verdict::TOO_SOON);
+  assert(decide(true, 1, 2, 1000, 0, 30) == Verdict::NO_TOKENS);
   printf("decide: ok\n");
 }
 
@@ -202,6 +242,10 @@ static void test_slot_due(void) {
   assert(slot_due(s, 8 * 60 + 45, 10));    // à l'heure
   assert(slot_due(s, 8 * 60 + 55, 10));    // dans la fenêtre de rattrapage
   assert(!slot_due(s, 8 * 60 + 56, 10));   // au-delà : sauté
+  // report d'une heure : un créneau bloqué par le quota reste dû
+  assert(slot_due(s, 8 * 60 + 45, 60));    // à l'heure
+  assert(slot_due(s, 9 * 60 + 44, 60));    // reporté, encore dans la fenêtre
+  assert(!slot_due(s, 9 * 60 + 46, 60));   // report expiré
 
   s.status = 0;
   assert(!slot_due(s, 8 * 60 + 45, 10));   // déjà distribué

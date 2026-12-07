@@ -25,7 +25,9 @@ Ce qu'elle attend, précisément :
 - **état** : `id,hour,minute,amount,status` concaténé, jusqu'à 10 entrées.
   Son regex (`XiaomiSmartFeeder.ts:24-25`) accepte n'importe quel séparateur
   entre enregistrements ; on conserve l'espace, comme aujourd'hui.
-- **statuts** : `0` distribué, `1` échec, `254` en cours, `255` à venir.
+- **statuts** : `0` distribué, `1` échec, `2` remis au lendemain (créneau créé
+  ou déplacé vers une heure déjà passée), `3` abandonné par l'anti-glouton,
+  `254` en cours, `255` à venir.
 - **amount** : 1 à 30.
 - **switch** : bascule globale du planning (l'entrée reste, seule l'activation
   change).
@@ -146,13 +148,17 @@ sont calculées sur ces sommes, avec 0 quand le dénominateur est nul.
 
 Les compteurs du jour sont persistés et remis à zéro au changement de jour
 local, jamais pendant un démarrage : l'horloge n'est pas encore synchronisée à
-ce moment-là, la comparaison exige donc une année plausible. Le changement de
-jour réarme aussi tous les statuts de créneaux, sans exception : un créneau
-marqué en échec la veille ne doit pas être condamné le lendemain, `slot_due`
-exigeant le statut 255.
+ce moment-là, la comparaison exige donc une année plausible.
 
-Les seaux ne sont pas remis à zéro à minuit, ils glissent sur 24 h. Le bouton
-`RAZ cumul 24h` les remplit à la demande.
+Le jour se déduit du journal horodaté, pas d'une globale restaurée : si un
+évènement postérieur à minuit existe, on est déjà dans la journée et rien n'est
+réarmé. C'est ce qui empêche un redémarrage en cours de journée de rendre de
+nouveau dus des créneaux déjà servis. Le vrai changement de jour réarme tous les
+statuts à 255, sans exception, `slot_due` exigeant cette valeur.
+
+Le cumul 24 h n'est pas un seau qui se recharge : c'est la somme des évènements
+horodatés encore dans les 86400 dernières secondes. Il baisse donc tout seul, à
+la seconde, quand une distribution sort de la fenêtre.
 
 La quantité confirmée est celle que l'ESP a demandée. `outfood_num` (siid 4,
 piid 4) n'est qu'un repli : au repos le MCU y republie son réglage interne, qui
