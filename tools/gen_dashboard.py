@@ -19,7 +19,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 COMMON = ROOT / "firmware" / "common.yaml"
 
 SECRETS = [
-    ("    password: ${ota_password}", "    password: !secret feeder_ota_password"),
     ("  ssid: ${wifi_ssid}\n  password: ${wifi_password}",
      "  ssid: !secret wifi_ssid\n  password: !secret wifi_password"),
     ("    password: ${ap_password}", "    password: !secret feeder_ap_password"),
@@ -38,7 +37,7 @@ HEADER = """# ==================================================================
 #
 # Secrets attendus dans le secrets.yaml du tableau de bord :
 #   wifi_ssid, wifi_password, feeder_ap_password,
-#   feeder_api_key (32 octets en base64), feeder_ota_password
+#   feeder_api_key (32 octets en base64)
 #
 # Principe : l'ESP est la seule autorité. Le planning, le quota et
 # l'anti-glouton vivent ici ; le microcontrôleur du distributeur redevient un

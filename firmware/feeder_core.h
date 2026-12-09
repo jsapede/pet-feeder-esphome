@@ -158,8 +158,13 @@ inline void plan_reset_status(Slot *s, int n) {
 // caméra. En cas de saturation, la plus ancienne est écrasée et l'appelant
 // en est averti (-1) pour le signaler dans le log.
 
-constexpr int MAX_EVENTS = 24;
-constexpr size_t JOURNAL_LEN = 181;  // 180 octets persistes + le zero
+// Capacite du journal : 58, bornee par le budget NVS (4 + 58*3 = 178 octets,
+// sous les 180 d'une cle ESP8266) et non par le quota. Le quota reglable va
+// jusqu'a 60, mais une journee a 60 distributions reste theorique : 58
+// couvre tres largement l'usage reel en gardant une precision a la seconde.
+// Sous-dimensionner ecraserait des entrees encore dans la fenetre et ferait
+// mentir le cumul.
+constexpr int MAX_EVENTS = 58;
 constexpr uint32_t WINDOW_S = 86400u;
 
 // Une distribution = un horodatage et une quantite. La somme sur 24 h est
@@ -226,49 +231,138 @@ inline uint32_t journal_next_drop(const FeedEvent *ev, int n, uint32_t now) {
   return best == 0 ? 0 : best + WINDOW_S;
 }
 
-// Forme persistee : "base;delta:portions:manuel;..." ou delta est l'ecart en
-// secondes avec la base (la plus ancienne entree). Ecrite du plus recent au
-// plus ancien : si la chaine deborde, ce sont les plus vieilles qui sautent,
-// donc le cumul reste surestime et non sous-estime.
-inline void journal_format(const FeedEvent *ev, int n, char *out, size_t outsz) {
-  if (outsz == 0) return;
-  out[0] = '\0';
-  uint32_t base = 0;
-  for (int i = 0; i < n; ++i)
-    if (ev[i].ts != 0 && (base == 0 || ev[i].ts < base)) base = ev[i].ts;
-  if (base == 0) return;
+// Persistance : l'ESP8266 ne laisse que 180 octets par cle, et un journal de
+// 58 evenements a la seconde n'y tient qu'au prix d'un format serre. On ne
+// stocke donc PAS les evenements mais des TOTAUX HORAIRES : au plus 24 heures
+// x 2 origines, 2 octets chacune, soit 97 octets au pire et beaucoup moins en
+// pratique (les heures sans distribution sont omises).
+//
+// Au redemarrage, chaque total est replace a la fin de son heure (UTC). Le
+// cumul 24 h reste juste en quantite ; seule l'heure d'expiration est
+// arrondie a pres d'une heure, ce qui est le compromis accepte : la
+// persistance est un secours, le journal vivant garde la seconde.
+constexpr uint8_t BUCKET_MAGIC = 0x80;
+constexpr size_t BUCKET_MAX_LEN = 1 + 64 * 2;  // 129 octets
 
-  int w = snprintf(out, outsz, "%u", (unsigned)base);
-  if (w < 0 || (size_t)w >= outsz) {
-    out[0] = '\0';
-    return;
+inline void bucket_pack(const FeedEvent *ev, int n, uint32_t now,
+                        std::string &out) {
+  out.clear();
+  if (now == 0) return;
+  uint32_t jour = now / 86400u;
+  // [veille][heure] : une meme heure peut exister deux fois dans la fenetre
+  // de 24 h (hier et aujourd'hui). Sans cette distinction, une tranche
+  // d'hier serait datee d'aujourd'hui a la restauration et le total du jour
+  // compterait des portions de la veille.
+  uint8_t por[2][24] = {}, man[2][24] = {};
+  for (int i = 0; i < n; ++i) {
+    uint32_t ts = ev[i].ts;
+    if (ts == 0) continue;
+    if (now >= ts && (now - ts) >= WINDOW_S) continue;  // hors fenetre
+    uint8_t j = (ts / 86400u) < jour ? 1 : 0;
+    uint8_t h = (uint8_t)((ts % 86400u) / 3600u);
+    uint16_t p = (uint16_t)(ev[i].manual ? man[j][h] : por[j][h]) + ev[i].portions;
+    if (p > 63) p = 63;
+    if (ev[i].manual)
+      man[j][h] = (uint8_t)p;
+    else
+      por[j][h] = (uint8_t)p;
   }
-  size_t o = (size_t)w;
-
-  // Du plus recent au plus ancien : une chaine tronquee perd les plus vieux.
-  bool done[MAX_EVENTS] = {false};
-  for (int k = 0; k < n; ++k) {
-    int pick = -1;
-    for (int i = 0; i < n; ++i) {
-      if (ev[i].ts == 0 || done[i]) continue;
-      if (pick < 0 || ev[i].ts > ev[pick].ts) pick = i;
+  uint8_t cnt = 0;
+  for (int j = 0; j < 2; ++j)
+    for (int h = 0; h < 24; ++h) {
+      if (por[j][h]) ++cnt;
+      if (man[j][h]) ++cnt;
     }
-    if (pick < 0) break;
-    done[pick] = true;
-    w = snprintf(out + o, outsz - o, ";%u:%u:%u",
-                 (unsigned)(ev[pick].ts - base), (unsigned)ev[pick].portions,
-                 ev[pick].manual ? 1u : 0u);
-    if (w < 0 || (size_t)w >= outsz - o) {
-      out[o] = '\0';
-      break;
+  if (cnt > 64) cnt = 64;
+  out.reserve(1 + (size_t)cnt * 2);
+  out.push_back((char)(BUCKET_MAGIC | (cnt & 0x3F)));
+  uint8_t ecrit = 0;
+  for (int j = 0; j < 2 && ecrit < cnt; ++j) {
+    for (int h = 0; h < 24 && ecrit < cnt; ++h) {
+      uint8_t flag = (j == 1) ? 0x40 : 0x00;
+      if (por[j][h]) {
+        out.push_back((char)h);
+        out.push_back((char)((por[j][h] & 0x3F) | flag));
+        ++ecrit;
+      }
+      if (man[j][h] && ecrit < cnt) {
+        out.push_back((char)h);
+        out.push_back((char)((man[j][h] & 0x3F) | flag | 0x80));
+        ++ecrit;
+      }
     }
-    o += (size_t)w;
   }
 }
 
-// Relit la forme ci-dessus. Chaque token est valide avant usage : une chaine
-// tronquee ou corrompue s'arrete proprement sans planter l'ESP.
-inline int journal_parse(const char *s, FeedEvent *ev, int maxn) {
+// Reconstruit la table depuis les totaux horaires. Un total peut depasser la
+// quantite d'une distribution reelle : on le fractionne en tranches de 9,
+// seule valeur qu'un evenement sait porter.
+inline int bucket_unpack(const uint8_t *s, size_t len, uint32_t now,
+                         FeedEvent *ev, int maxn) {
+  if (s == nullptr || len < 1 || now == 0) return 0;
+  int n = s[0] & 0x3F;
+  if ((size_t)n * 2 + 1 > len) n = (int)((len - 1) / 2);
+  uint32_t day0 = (now / 86400u) * 86400u;
+  int m = 0;
+  for (int i = 0; i < n && m < maxn; ++i) {
+    uint8_t h = (uint8_t)s[1 + (size_t)i * 2];
+    uint8_t v = (uint8_t)s[2 + (size_t)i * 2];
+    if (h > 23) continue;
+    int p = v & 0x3F;
+    if (p == 0) continue;
+    uint32_t ts = day0 + (uint32_t)h * 3600u + 3599u;  // fin de l'heure
+    if (v & 0x40) ts -= WINDOW_S;                     // tranche de la veille
+    if (ts > now) ts -= WINDOW_S;                     // heure pas encore passee
+    while (p > 0 && m < maxn) {
+      int q = p > 9 ? 9 : p;
+      ev[m].ts = ts;
+      ev[m].portions = (uint8_t)q;
+      ev[m].manual = (v & 0x80) != 0;
+      ++m;
+      p -= q;
+    }
+  }
+  return m;
+}
+
+// Vue lisible pour l'affichage : "HHMM:P" par entree, M pour un manuel.
+// L'heure locale est deduite de now et min_of_day, sans dependre du fuseau
+// ni d'une bibliotheque de temps. La chaine est tronquee proprement et
+// terminee par "+N" s'il reste des entrees : le total, lui, reste exact.
+inline void journal_readable(const FeedEvent *ev, int n, uint32_t now,
+                             int min_of_day, int total, char *out,
+                             size_t outsz) {
+  if (outsz == 0) return;
+  int w = snprintf(out, outsz, "total=%d|", total);
+  if (w < 0) { out[0] = '\0'; return; }
+  size_t o = (size_t)w;
+  uint32_t local = (uint32_t)min_of_day * 60u + (now % 60u);
+  int shown = 0;
+  for (int i = 0; i < n; ++i) {
+    if (ev[i].ts == 0) continue;
+    // Ne pas afficher une entree sortie de la fenetre : sinon la liste ne
+    // somme plus le total annonce en tete.
+    if (now >= ev[i].ts && (uint32_t)(now - ev[i].ts) >= WINDOW_S) continue;
+    if (o + 16 >= outsz) {
+      snprintf(out + o, outsz - o, "+%d", n - i);
+      return;
+    }
+    uint32_t age = (now >= ev[i].ts) ? (now - ev[i].ts) : 0u;
+    uint32_t sec = (local + 86400u - (age % 86400u)) % 86400u;
+    w = snprintf(out + o, outsz - o, "%02u%02u:%u%s,", (unsigned)(sec / 3600u),
+                 (unsigned)((sec / 60u) % 60u), (unsigned)ev[i].portions,
+                 ev[i].manual ? "M" : "");
+    if (w < 0) break;
+    o += (size_t)w;
+    ++shown;
+  }
+  (void)shown;
+}
+
+// Relit l'ancien format texte : "base;delta:portions:manuel;...". Chaque
+// token est valide avant usage : une chaine tronquee ou corrompue s'arrete
+// proprement sans planter l'ESP.
+inline int journal_parse_text(const char *s, FeedEvent *ev, int maxn) {
   int n = 0;
   if (s == nullptr || *s == '\0') return 0;
   char *end = nullptr;
@@ -296,7 +390,42 @@ inline int journal_parse(const char *s, FeedEvent *ev, int maxn) {
   return n;
 }
 
-// ---- Décision ------------------------------------------------------------
+// Somme des portions par origine depuis `since` (minuit local). Sert a
+// reconstruire les compteurs du jour a partir du journal, au demarrage et au
+// changement de jour : le journalier ne doit pas dependre d'une globale
+// restauree separement, sinon les deux totaux peuvent diverger apres un
+// reboot (le 24 h se recalcule, le journalier non).
+inline void journal_today(const FeedEvent *ev, int n, uint32_t since,
+                          int &auto_p, int &manual_p) {
+  auto_p = 0;
+  manual_p = 0;
+  for (int i = 0; i < n; ++i) {
+    if (ev[i].ts == 0 || ev[i].ts < since) continue;
+    if (ev[i].manual)
+      manual_p += ev[i].portions;
+    else
+      auto_p += ev[i].portions;
+  }
+}
+
+// Point d'entree unique : totaux horaires si le marqueur est present, ancien
+// texte sinon (journal ecrit avant le passage aux buckets, relu tel quel).
+// Les buckets sont des heures de la journee : ils ne peuvent pas etre
+// reconstitues sans horloge, d'ou le retour -1 qui demande a l'appelant de
+// reessayer une fois l'heure connue.
+inline int journal_parse(const uint8_t *s, size_t len, FeedEvent *ev, int maxn,
+                         uint32_t now) {
+  if (s == nullptr || len == 0) return 0;
+  if ((uint8_t)s[0] & 0x80) {
+    if (now == 0) return -1;
+    return bucket_unpack(s, len, now, ev, maxn);
+  }
+  char tmp[256];
+  size_t c = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+  memcpy(tmp, s, c);
+  tmp[c] = '\0';
+  return journal_parse_text(tmp, ev, maxn);
+}
 
 enum class Verdict { OK, DISABLED, NO_TOKENS, TOO_SOON, SLOT_SOON, BAD_AMOUNT };
 

@@ -35,9 +35,19 @@ esphome:
       # corrompue ne casse rien : le parseur s'arrête au premier token
       # invalide et le journal repart de ce qui a été lu.
       - lambda: |-
-          int n = feeder::journal_parse(id(feed_journal_str).c_str(),
-                                        feeder::journal, feeder::MAX_EVENTS);
-          ESP_LOGI("feed", "journal 24h restauré: %d heure(s)", n);
+          const std::string &js = id(feed_journal_str);
+          ESP_LOGI("feed", "journal brut: %u octet(s), premier=%u",
+                   (unsigned) js.size(),
+                   js.empty() ? 0u : (unsigned)(uint8_t) js[0]);
+          int n = feeder::journal_parse((const uint8_t *) js.data(), js.size(),
+                                        feeder::journal, feeder::MAX_EVENTS,
+                                        (uint32_t) id(now_e));
+          if (n < 0) {
+            id(journal_pending) = true;
+            ESP_LOGI("feed", "journal horaire: en attente de l'horloge");
+          } else {
+            ESP_LOGI("feed", "journal 24h restauré: %d heure(s)", n);
+          }
       - delay: 5s
       # Le MCU garde son planning éteint : l'ESP est la seule autorité.
       - lambda: id(miot_main).queue_command("set_properties 5 5 0");
@@ -47,17 +57,10 @@ esphome:
           id(last_error).publish_state("");
           if (!id(last_feed_source).has_state())
             id(last_feed_source).publish_state("aucune distribution depuis démarrage");
-          if (id(plan_schema_v) < 2) {
-            feeder::Slot sl[feeder::MAX_SLOTS];
-            int nl = feeder::plan_parse(id(plan_str).c_str(), sl, feeder::MAX_SLOTS);
-            for (int i = 0; i < nl; ++i)
-              if (!feeder::slot_empty(sl[i])) sl[i].status = 255;
-            char o[feeder::PLAN_LEN];
-            feeder::plan_format(sl, nl, o, sizeof o);
-            id(plan_str) = o;
-            id(plan_schema_v) = 2;
-            ESP_LOGI("plan", "migration des statuts: tous remis à « à venir »");
-          }
+          // Plus de migration de format au demarrage : la conversion vers le
+          // format avec statuts a deja eu lieu. La rejouer a chaque boot
+          // ecrasait les statuts reels (les creneaux servis repassaient en
+          // « manque » des que leur heure etait depassee).
       - component.update: raw_feed_plan
       # Publication différée : au démarrage l'heure n'est pas encore connue
       # (now_e = 0), et une somme calculée à ce moment compte à tort le seau
@@ -98,10 +101,12 @@ globals:
   # global non restaurait d'ESPHome serait local à setup(), hors de portée
   # des lambdas.
 
-  # Forme persistée du journal : "base;delta:portions:manuel;...". C'est elle
-  # qui survit au reboot et qui porte l'amorçage depuis l'historique Home
-  # Assistant via le service seed_journal. 180 octets : le store de
-  # l'ESP8266 plafonne à 128 mots et le planning en prend déjà 64.
+  # Forme persistée du journal : binaire compact (voir journal_serialize
+  # dans feeder_core.h), base + 3 octets par entrée, 178 octets au pire.
+  # NE PAS changer cette valeur : SZ (max + 1) entre dans la clé de
+  # restauration, donc la modifier invalide le journal déjà stocké en NVS et
+  # le compteur 24 h repart de zéro. 180 est aussi la contrainte du store
+  # ESP8266 (128 mots, dont 64 déjà pris par le planning).
   - id: feed_journal_str
     type: std::string
     restore_value: true
@@ -169,6 +174,25 @@ globals:
     type: int
     restore_value: true
     initial_value: "0"
+  # Faux au demarrage : force le recalcul des compteurs du jour depuis le
+  # journal des que l'heure est connue, puisqu'on ne peut pas se fier a la
+  # restauration de day_key ni a celle des compteurs.
+  - id: today_rebuilt
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  # Vrai quand la persistance contient des totaux horaires et que l'horloge
+  # n'est pas encore disponible : la table sera reconstituee au premier tour
+  # de boucle ou l'heure sera connue.
+  - id: journal_pending
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  # Faux tant que la persistance n'a pas ete reecrite au format courant.
+  - id: journal_packed
+    type: bool
+    restore_value: false
+    initial_value: "false"
 
   # Éphémères
   - id: now_e
@@ -211,6 +235,8 @@ globals:
     type: int
     restore_value: true
     initial_value: "0"
+    # Réservé : la migration de format n'est plus rejouée. Garder la globale
+    # en place, un retrait décale les offsets des préférences suivantes.
   # Diagnostic : une distribution commandée mais jamais confirmée.
   - id: last_feed_success
     type: bool
@@ -228,6 +254,14 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+
+  # Delai (s) jusqu'a la prochaine sortie de fenetre du journal. Porte par une
+  # globale et non par un `static` local : le lambda qui l'ecrit et celui du
+  # timer qui le lit sont deux fonctions distinctes.
+  - id: evict_delay
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
 
 # Horloge : Home Assistant en priorité, SNTP de secours. C'est ce qui permet
 # de distribuer le planning même si Home Assistant est arrêté (contrairement
@@ -261,9 +295,9 @@ api:
   encryption:
     key: ${api_key}
   reboot_timeout: 0s
-  services:
+  actions:
     # --- Contrat de la carte ---------------------------------------------
-    - service: add_scheduled_feed
+    - action: add_scheduled_feed
       variables:
         id: int
         hour: int
@@ -283,7 +317,7 @@ api:
             id(raw_feed_plan).update();
             ESP_LOGI("plan", "add %02d:%02d x%d -> %d entrées", hour, minute, portions, n);
 
-    - service: edit_scheduled_feed
+    - action: edit_scheduled_feed
       variables:
         id: int
         hour: int
@@ -302,7 +336,7 @@ api:
             id(plan_str) = out;
             id(raw_feed_plan).update();
 
-    - service: remove_scheduled_feed
+    - action: remove_scheduled_feed
       variables:
         id: int
       then:
@@ -318,7 +352,7 @@ api:
             id(plan_str) = out;
             id(raw_feed_plan).update();
 
-    - service: toggle_scheduled_feed
+    - action: toggle_scheduled_feed
       variables:
         id: int
       then:
@@ -335,7 +369,7 @@ api:
     # "ts:portions:manuel;..." remplace le journal entier. À appeler une fois
     # après le premier flash, avec les distributions réelles des 24 h
     # écoulées : le cumul ne repart pas de zéro et le quota reste juste.
-    - service: seed_journal
+    - action: seed_journal
       variables:
         data: string
       then:
@@ -348,13 +382,16 @@ api:
               feeder::journal[i].portions = 0;
               feeder::journal[i].manual = false;
             }
-            int n = feeder::journal_parse(data.c_str(), feeder::journal,
-                                          feeder::MAX_EVENTS);
-            char buf[feeder::JOURNAL_LEN];
-            feeder::journal_format(feeder::journal, feeder::MAX_EVENTS,
-                                   buf, sizeof buf);
-            id(feed_journal_str) = buf;
+            int n = feeder::journal_parse((const uint8_t *) data.c_str(),
+                                          strlen(data.c_str()),
+                                          feeder::journal, feeder::MAX_EVENTS,
+                                          (uint32_t) id(now_e));
+            feeder::bucket_pack(feeder::journal, feeder::MAX_EVENTS,
+                                (uint32_t) id(now_e), id(feed_journal_str));
             ESP_LOGI("feed", "journal amorcé: %d heure(s) lues", n);
+            // Le journal vient de changer : les compteurs du jour doivent
+            // etre recalcules depuis lui, sinon ils gardent l'ancienne valeur.
+            id(today_rebuilt) = false;
             id(portions_24h).update();
             id(manual_24h_sensor).update();
             id(total_24h_sensor).update();
@@ -365,7 +402,7 @@ api:
     # --- Demandes de distribution ----------------------------------------
     # Appelée par HA sur détection caméra. L'ESP décide (quota + anti-glouton)
     # et publie le verdict : HA n'a plus à porter la logique.
-    - service: request_feed
+    - action: request_feed
       variables:
         portions: int
       then:
@@ -411,7 +448,7 @@ api:
     # Bypass complet : ni quota, ni anti-glouton, et surtout on ne touche pas à
     # last_feed_epoch. Un appui humain ne prolonge pas le blocage en cours et
     # ne le réarme pas ; le cooldown existant garde son échéance.
-    - service: dispense_food
+    - action: dispense_food
       variables:
         portions: int
       then:
@@ -427,13 +464,15 @@ api:
                      portions);
 
     # Compat : l'ancienne automatisation appelait ce service.
-    - service: refresh_feed_plan
+    - action: refresh_feed_plan
       then:
         - component.update: raw_feed_plan
 
 ota:
+  # Pas de password : l'API est chiffrée, donc l'OTA l'est aussi. Le mot de
+  # passe ne servirait qu'aux outils sans support du chiffrement, pour ~3,5 Ko
+  # de flash et 60 octets de RAM sur ESP8266.
   - platform: esphome
-    password: ${ota_password}
 
 wifi:
   ssid: ${wifi_ssid}
@@ -593,6 +632,27 @@ text_sensor:
     update_interval: never
     entity_category: diagnostic
     lambda: return id(plan_str);
+
+  # Vue lisible de la table 24 h : la source de vérité reste le journal en
+  # mémoire, ce capteur ne sert qu'à l'audit depuis HA. Pas d'update_interval :
+  # il est republié aux seuls moments où la table change (distribution, sortie
+  # de fenêtre), sinon il republierait la même liste chaque minute.
+  - platform: template
+    id: journal_24h
+    name: "Journal 24h"
+    icon: mdi:format-list-numbered
+    update_interval: never
+    entity_category: diagnostic
+    lambda: |-
+      static char buf[256];
+      const uint32_t now = (uint32_t) id(now_e);
+      const int total = feeder::journal_sum(feeder::journal, feeder::MAX_EVENTS,
+                                            now, false) +
+                        feeder::journal_sum(feeder::journal, feeder::MAX_EVENTS,
+                                            now, true);
+      feeder::journal_readable(feeder::journal, feeder::MAX_EVENTS, now,
+                               id(min_of_day), total, buf, sizeof buf);
+      return {buf};
 
   - platform: template
     id: last_feed_source
@@ -1057,10 +1117,9 @@ event:
             int slot = feeder::journal_push(feeder::journal, feeder::MAX_EVENTS,
                                             (uint32_t) id(now_e), amt,
                                             id(pending_manual));
-            char buf[feeder::JOURNAL_LEN];
-            feeder::journal_format(feeder::journal, feeder::MAX_EVENTS,
-                                   buf, sizeof buf);
-            id(feed_journal_str) = buf;
+            feeder::bucket_pack(feeder::journal, feeder::MAX_EVENTS,
+                                (uint32_t) id(now_e), id(feed_journal_str));
+            id(journal_24h).update();
             if (id(pending_manual)) {
               id(portions_manual_today) += amt;
             } else {
@@ -1154,6 +1213,26 @@ event:
     event_type: feedstart
     internal: true
     on_event:
+      - lambda: |-
+          // Appui sur le bouton de l'appareil : le MCU démarre seul, aucun
+          // service ESPHome n'est appelé, donc pending_portions reste à 0 et
+          // la confirmation serait jetée par le garde-fou « aucune commande
+          // en vol ». On arme ici une commande externe pour que le
+          // feedsuccess qui suit soit compté comme manuel.
+          // Garde-fou : on ignore les 2 premières minutes d'uptime, sinon un
+          // feedstart émis au démarrage créerait une portion fantôme
+          // persistée dans le journal (donc quota rogné définitivement).
+          if (id(pending_portions) <= 0 && millis() > 120000 && id(now_e) > 0) {
+            // Un appui sur le bouton de l'appareil délivre toujours UNE portion.
+            // outfood_num ne porte pas la dose : le MCU y republie son réglage
+            // interne (5), ce qui comptait 5 portions pour un seul appui.
+            id(pending_slot_id) = -1;
+            id(pending_portions) = 1;
+            id(pending_since) = id(now_e);
+            id(pending_timed_out) = false;
+            id(pending_manual) = true;
+            ESP_LOGI("feed", "bouton appareil: 1 portion armée en manuel");
+          }
       - event.trigger:
           id: feed_event
           event_type: "start"
@@ -1192,22 +1271,24 @@ script:
       - lambda: |-
           uint32_t now = (uint32_t) id(now_e);
           if (now == 0) return;
-          static uint32_t s_now, s_delay;
-          s_now = now;
           uint32_t due = feeder::journal_next_drop(feeder::journal,
                                                    feeder::MAX_EVENTS, now);
           if (due == 0) return;
-          uint32_t delay = (due > s_now) ? (due - s_now) : 0;
+          uint32_t delay = (due > now) ? (due - now) : 0;
           if (delay < 1) delay = 1;
-          s_delay = delay;   // capturé par valeur dans le lambda du timer
+          id(evict_delay) = delay;
           id(journal_evict_timer).execute();
           ESP_LOGI("feed", "journal 24h: prochaine baisse dans %u s", delay);
 
   # Timer unique d'éviction : il ne fait que republier les compteurs, la
-  # sortie de fenêtre étant calculée à la lecture. Armé sur l'heure de la
-  # plus ancienne distribution, jamais depuis une horloge périodique.
+  # sortie de fenêtre étant calculée à la lecture. Il doit ATTENDRE le délai
+  # calculé par journal_evict_arm, puis se réarmer pour la sortie suivante :
+  # sans le delay, il republiait la valeur inchangée immédiatement et le
+  # cumul 24 h restait figé jusqu'à la distribution suivante.
   - id: journal_evict_timer
+    mode: restart
     then:
+      - delay: !lambda "return (uint32_t)(id(evict_delay) * 1000u);"
       - lambda: |-
           id(portions_24h).update();
           id(manual_24h_sensor).update();
@@ -1215,6 +1296,8 @@ script:
           id(tokens_left).update();
           id(pct_24h_auto).update();
           id(pct_24h_manual).update();
+          id(journal_24h).update();
+      - lambda: id(journal_evict_arm).execute();
 
 # ---------------------------------------------------------------------------
 # Boucle de décision : déclenchement des créneaux du planning, clôture des
@@ -1233,6 +1316,35 @@ interval:
           id(now_e) = (int64_t) t.timestamp;
           id(min_of_day) = t.hour * 60 + t.minute;
           if (id(boot_min_of_day) < 0) id(boot_min_of_day) = id(min_of_day);
+
+          // Totaux horaires persistés alors que l'horloge n'était pas encore
+          // disponible : on les replace maintenant, une heure de la journée
+          // n'ayant de sens qu'avec la date courante.
+          if (id(journal_pending) && id(now_e) > 0) {
+            const std::string &js = id(feed_journal_str);
+            int n = feeder::bucket_unpack((const uint8_t *) js.data(),
+                                          js.size(), (uint32_t) id(now_e),
+                                          feeder::journal, feeder::MAX_EVENTS);
+            id(journal_pending) = false;
+            id(today_rebuilt) = false;  // force le recalcul des compteurs
+            ESP_LOGI("feed", "journal horaire restauré: %d evt", n);
+            id(portions_24h).update();
+            id(total_24h_sensor).update();
+            id(tokens_left).update();
+            id(journal_evict_arm).execute();
+          }
+
+          // Une seule fois l'horloge connue : normalise la persistance au
+          // format courant (totaux horaires), même sans distribution depuis
+          // le démarrage. Sans ça le format texte survivrait jusqu'au
+          // prochain service rendu.
+          if (!id(journal_packed) && id(now_e) > 0 && !id(journal_pending)) {
+            feeder::bucket_pack(feeder::journal, feeder::MAX_EVENTS,
+                                (uint32_t) id(now_e), id(feed_journal_str));
+            id(journal_packed) = true;
+            ESP_LOGI("feed", "journal persisté en totaux horaires: %u octet(s)",
+                     (unsigned) id(feed_journal_str).size());
+          }
 
           // Première publication des compteurs 24 h, une fois l'heure sûre.
           // Ensuite ils ne se republient qu'à une distribution ou au timer
@@ -1299,28 +1411,63 @@ interval:
           // déjà dans la journée.
           int dk = t.year * 1000 + t.day_of_year;
           bool fed_today = false;
+          uint32_t day_start = 0;
           if (id(now_e) > 0) {
-            uint32_t day_start = (uint32_t)(id(now_e) -
+            day_start = (uint32_t)(id(now_e) -
                 (t.hour * 3600 + t.minute * 60 + t.second));
             for (int i = 0; i < feeder::MAX_EVENTS; ++i) {
               uint32_t ts = feeder::journal[i].ts;
               if (ts != 0 && ts >= day_start) { fed_today = true; break; }
             }
           }
-          if (t.year >= 2024 && dk != id(day_key)) {
+          if (t.year >= 2024 && (dk != id(day_key) || !id(today_rebuilt))) {
             ESP_LOGI("feed", "jour: an=%d dk=%d ancien=%d today=%d deja_servi=%d",
                      t.year, dk, id(day_key), id(portions_dispensed_today),
                      (int) fed_today);
+            ESP_LOGI("feed", "journal persisté: %u octet(s), premier=%u",
+                     (unsigned) id(feed_journal_str).size(),
+                     id(feed_journal_str).empty() ? 0u
+                         : (unsigned)(uint8_t) id(feed_journal_str)[0]);
+            {
+              int nb = 0;
+              uint32_t tmin = 0, tmax = 0;
+              for (int i = 0; i < feeder::MAX_EVENTS; ++i) {
+                uint32_t ts = feeder::journal[i].ts;
+                if (ts == 0) continue;
+                ++nb;
+                if (tmin == 0 || ts < tmin) tmin = ts;
+                if (ts > tmax) tmax = ts;
+              }
+              ESP_LOGI("feed", "journal mémoire: %d evt, tmin=%u tmax=%u now=%u",
+                       nb, (unsigned) tmin, (unsigned) tmax,
+                       (unsigned) id(now_e));
+            }
+            // Les compteurs du jour sont RECALCULÉS depuis le journal, seule
+            // source de vérité : après un reboot, les globals NVS peuvent
+            // être périmées alors que la table est juste. Le 24 h et le
+            // journalier sortent ainsi de la même liste.
+            int auto_p = 0, manual_p = 0;
+            feeder::journal_today(feeder::journal, feeder::MAX_EVENTS,
+                                  day_start, auto_p, manual_p);
+            id(portions_auto_today) = auto_p;
+            id(portions_manual_today) = manual_p;
+            id(portions_dispensed_today) = auto_p + manual_p;
             id(day_key) = dk;
+            id(today_rebuilt) = true;
+            id(dispensed_today).update();
+            id(auto_today_sensor).update();
+            id(manual_today_sensor).update();
+            id(journal_24h).update();
+            id(pct_24h_auto).update();
+            id(pct_24h_manual).update();
+            ESP_LOGI("feed", "jour: compteurs recalculés auto=%d manuel=%d",
+                     auto_p, manual_p);
             if (fed_today) {
-              // Redémarrage en cours de journée : compteurs et statuts
+              // Redémarrage en cours de journée : statuts du planning
               // conservés, sinon un créneau déjà servi repasserait.
               id(boot_min_of_day) = 0;
               ESP_LOGI("plan", "journée en cours, statuts conservés");
             } else {
-              id(portions_dispensed_today) = 0;
-              id(portions_auto_today) = 0;
-              id(portions_manual_today) = 0;
               id(unsuccessful_today) = 0;
               id(boot_min_of_day) = 0;
               feeder::Slot s[feeder::MAX_SLOTS];

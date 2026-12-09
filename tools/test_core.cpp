@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include "feeder_core.h"
 
 using namespace feeder;
@@ -159,41 +160,86 @@ static void test_journal(void) {
     assert(journal_next_drop(j, MAX_EVENTS, after) == t0 - 500 + 86400);
   }
 
-  // Aller-retour texte : c'est ce qui survit au reboot
+  // Aller-retour des totaux horaires : c'est ce qui survit au reboot
   {
     FeedEvent a[MAX_EVENTS] = {};
     journal_push(a, MAX_EVENTS, t0 - 7200, 2, false);
     journal_push(a, MAX_EVENTS, t0 - 60, 1, true);
-    char buf[JOURNAL_LEN];
-    journal_format(a, MAX_EVENTS, buf, sizeof buf);
+    std::string buf;
+    bucket_pack(a, MAX_EVENTS, t0, buf);
+    assert(((uint8_t)buf[0] & 0x80) != 0);
+    assert(buf.size() <= BUCKET_MAX_LEN);
     FeedEvent b[MAX_EVENTS] = {};
-    assert(journal_parse(buf, b, MAX_EVENTS) == 2);
+    int n = bucket_unpack((const uint8_t *)buf.data(), buf.size(), t0, b,
+                          MAX_EVENTS);
+    assert(n >= 2);
     assert(journal_sum(b, MAX_EVENTS, t0, false) == 2);
     assert(journal_sum(b, MAX_EVENTS, t0, true) == 1);
-    // Les horodatages eux-memes sont restitues a la seconde
-    assert(journal_next_drop(b, MAX_EVENTS, t0) == t0 - 7200 + 86400);
   }
 
-  // Une journee chargee tient dans JOURNAL_LEN
+  // Une meme heure sur deux jours reste distincte apres restauration
   {
-    FeedEvent c[MAX_EVENTS] = {};
-    for (uint32_t k = 0; k < 16; ++k) journal_push(c, MAX_EVENTS, t0 - k * 3600, 9, false);
-    char buf[JOURNAL_LEN];
-    journal_format(c, MAX_EVENTS, buf, sizeof buf);
-    assert(strlen(buf) < JOURNAL_LEN);
-    FeedEvent d[MAX_EVENTS] = {};
-    int n = journal_parse(buf, d, MAX_EVENTS);
-    assert(n == 16);
-    assert(journal_sum(d, MAX_EVENTS, t0, false) == 144);
+    const uint32_t day0 = (t0 / 86400u) * 86400u;
+    FeedEvent a[MAX_EVENTS] = {};
+    journal_push(a, MAX_EVENTS, day0 - 3600, 5, false);  // hier
+    journal_push(a, MAX_EVENTS, day0 + 60, 2, false);    // aujourd'hui
+    std::string buf;
+    bucket_pack(a, MAX_EVENTS, t0, buf);
+    FeedEvent b[MAX_EVENTS] = {};
+    assert(bucket_unpack((const uint8_t *)buf.data(), buf.size(), t0, b,
+                         MAX_EVENTS) >= 2);
+    int auj = 0, veille = 0;
+    for (int i = 0; i < MAX_EVENTS; ++i) {
+      if (b[i].ts == 0) continue;
+      if (b[i].ts >= day0)
+        auj += b[i].portions;
+      else
+        veille += b[i].portions;
+    }
+    assert(auj == 2);
+    assert(veille == 5);
   }
 
-  // Une chaine corrompue s'arrete proprement, sans rien inventer
+  // Un total horaire superieur a 9 est fractionne, la somme reste juste
+  {
+    FeedEvent a[MAX_EVENTS] = {};
+    for (int k = 0; k < 7; ++k)
+      journal_push(a, MAX_EVENTS, t0 - 100 + (uint32_t)k, 9, false);
+    std::string buf;
+    bucket_pack(a, MAX_EVENTS, t0, buf);
+    assert(buf.size() <= BUCKET_MAX_LEN);
+    FeedEvent b[MAX_EVENTS] = {};
+    int n = bucket_unpack((const uint8_t *)buf.data(), buf.size(), t0, b,
+                          MAX_EVENTS);
+    assert(n >= 1);
+    assert(journal_sum(b, MAX_EVENTS, t0, false) == 63);
+  }
+
+  // Ancien format texte : relu tel quel au premier boot apres migration, et
+  // une chaine corrompue s'arrete proprement sans rien inventer.
   {
     FeedEvent j[MAX_EVENTS] = {};
-    assert(journal_parse("1700000000;60:2:0;bad", j, MAX_EVENTS) == 1);
-    assert(journal_parse("", j, MAX_EVENTS) == 0);
-    assert(journal_parse(nullptr, j, MAX_EVENTS) == 0);
-    assert(journal_parse("0;0:1:0", j, MAX_EVENTS) == 0);
+    const char *old = "1700000000;60:2:0;bad";
+    assert(journal_parse((const uint8_t *)old, strlen(old), j, MAX_EVENTS, t0) == 1);
+    assert(journal_parse(nullptr, 0, j, MAX_EVENTS, t0) == 0);
+    const char *zero = "0;0:1:0";
+    assert(journal_parse((const uint8_t *)zero, strlen(zero), j, MAX_EVENTS, t0) == 0);
+  }
+
+  // Recalcul du journalier depuis le journal : ce que fait le firmware au
+  // demarrage et a minuit. Le 24 h et le journalier doivent sortir de la
+  // meme table, sinon ils divergent apres un reboot.
+  {
+    FeedEvent e[MAX_EVENTS] = {};
+    const uint32_t midnight = t0 - (t0 % 86400);
+    journal_push(e, MAX_EVENTS, midnight + 60, 2, false);
+    journal_push(e, MAX_EVENTS, midnight + 7200, 1, true);
+    journal_push(e, MAX_EVENTS, midnight - 60, 5, false);  // la veille
+    journal_push(e, MAX_EVENTS, midnight + 8000, 3, false);
+    int a = 0, m = 0;
+    journal_today(e, MAX_EVENTS, midnight, a, m);
+    assert(a == 5);
+    assert(m == 1);
   }
 
   // Saturation : la plus ancienne est ecrasee et l'appelant est averti

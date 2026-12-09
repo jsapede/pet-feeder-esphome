@@ -33,7 +33,7 @@ Three references, and what this repo takes from each.
 |---|---|---|
 | Schedule | written to the MCU, read back as an opaque frame (`5/12`) | stored in ESP NVS, in the card's own format |
 | Plan decoding | `strtok`/`atoi` over the MCU frame | removed: there is no frame to parse |
-| Quota | daily counter reset at midnight | token bucket over a rolling 24 h |
+| Quota | daily counter reset at midnight | rolling 24 h journal of timestamped events |
 | Clock | Home Assistant only | Home Assistant, SNTP as fallback |
 | Dispense decision | split between HA and the MCU | one function, in the ESP (`feeder::decide`) |
 | Anti-gulp | Home Assistant timer | in the ESP, one cooldown shared by every path |
@@ -59,6 +59,11 @@ and it does not count against the automatic 24 h total, so the schedule and the
 camera lose nothing. The native button and the Home Assistant service follow the
 same path.
 
+They differ on the amount. The device button always dispenses one portion, that
+is what the MCU does on its own. The Home Assistant call sends the value of
+`number.<dev>_dispense_amount`. Both are booked as manual, with the amount that
+actually went out.
+
 The schedule itself is exposed as `sensor.<dev>_raw_feed_plan`, one
 `id,hour,minute,portions,status` per slot. The status is what the Lovelace card
 reads, so the six cases are kept distinct:
@@ -74,6 +79,13 @@ reads, so the six cases are kept distinct:
 
 Codes `2` and `3` exist so the card can tell "nothing was expected today" and
 "the anti-gulp ate it" apart from a real failure.
+
+Statuses are stored with the plan in NVS and survive a reboot. The plan string
+carries them, so nothing else has to be persisted. An earlier build converted
+the plan format at startup and did it again on every boot, which reset every
+status to pending: a slot already served was then shown as failed once its hour
+had passed. That conversion is gone. Codes `2` and `3` still fall back to
+pending at local midnight.
 
 That gives two families of counters, and they are meant to stay apart. Each one
 tracks the day since midnight and a rolling 24 h window.
@@ -113,21 +125,28 @@ How the numbers move:
   timestamped event, and the total is the sum of the events still inside the
   last 86400 seconds. An event drops out to the second when it reaches 24 h, so
   the total can go down without anything being fed. No recharge, no rounding.
+- Reboot safety is coarser on purpose. The journal is written to NVS as hourly
+  slices, not as events: one byte of header, then two bytes per non-empty hour,
+  capped at 64 slices. The restored copy keeps the portions and the origin but
+  rounds the time to the end of the hour. The live journal keeps the second;
+  only what survives a reboot is rounded, which is the price of fitting in 180
+  bytes of NVS regardless of how many distributions happened.
 - The automatic total is the only one compared against `quota`. The manual
   events are kept apart and never consume it.
 - At local midnight the daily counters go back to zero and every slot status is
   reset to pending, so a slot that failed yesterday is not condemned today. The
-  buckets are untouched, they slide on their own.
+  journal is untouched, it slides on its own.
 
 Three controls, all from Home Assistant:
 
-- `Plafond 24h` switch. Turning it off removes only the quota refusal. The bucket
-  keeps being debited, so the counters stay truthful, and the anti-gulp still
-  applies. The schedule and the camera can then dispense without any ceiling.
+- `Plafond 24h` switch. Turning it off removes only the quota refusal. The
+  journal keeps recording, so the counters stay truthful, and the anti-gulp
+  still applies. The schedule and the camera can then dispense without any
+  ceiling.
 - `RAZ total journalier` button. Sets the daily total, both daily splits and the
-  failure count back to zero. The buckets are not touched.
-- `RAZ cumul 24h` button. Refills both buckets, so the 24 h counters and shares
-  go back to zero and the remaining quota returns to `quota`.
+  failure count back to zero. The journal is not touched.
+- `RAZ cumul 24h` button. Clears the journal, so the 24 h counters and shares go
+  back to zero and the remaining quota returns to `quota`.
 
 The older `Reset Daily Total` button is still there. It does the same as
 `RAZ total journalier` with a configurable target value instead of zero.
@@ -175,7 +194,7 @@ display of the decision, never the decision itself.
 
 ```
 firmware/
-  feeder_core.h     pure logic (schedule, token bucket, verdict), no ESPHome dependency
+  feeder_core.h     pure logic (schedule, journal, verdict), no ESPHome dependency
   common.yaml       the firmware: entities, services, decision loop
   feeder-dev.yaml   build entry with no secrets, never flash it
   feeder.yaml       production entry (reads secrets.yaml)
@@ -198,8 +217,9 @@ cd tools
 g++ -std=c++17 -Wall -Wextra -I../firmware test_core.cpp -o /tmp/test_core && /tmp/test_core
 ```
 
-It prints `TOUT OK`. The check covers schedule parsing, the edit guards, token
-bucket monotonicity, the verdicts, and the catch-up window.
+It prints `TOUT OK`. The check covers schedule parsing, the edit guards, journal
+sum and expiry, the hourly slice round-trip, the verdicts, and the catch-up
+window.
 
 ## Build and flash
 
@@ -223,6 +243,10 @@ Two things that cost time and are worth writing down:
 - The OTA port depends on the declared platform. The legacy `ota` platform
   listens on **8266**, `ota: platform: esphome` on **3232**. Probing the wrong
   port returns `Connection refused` while OTA is in fact working.
+- Updates are encrypted with the API key, so there is no OTA password to set.
+  `esphome upload` reads the key from `secrets.yaml` and negotiates the encrypted
+  transport on its own. A password would only help an uploader that cannot
+  encrypt, and it costs flash and RAM for nothing.
 
 ## Using it from the ESPHome dashboard
 
